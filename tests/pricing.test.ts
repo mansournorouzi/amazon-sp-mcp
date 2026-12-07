@@ -86,8 +86,16 @@ describe('get_my_price', () => {
         ],
       },
       Offers: [
-        { MyOffer: false, IsBuyBoxWinner: false },
-        { MyOffer: true, IsBuyBoxWinner: true },
+        { SellerId: 'OTHER', MyOffer: false, IsBuyBoxWinner: false },
+        {
+          SellerId: 'TESTSELLER',
+          MyOffer: true,
+          IsBuyBoxWinner: true,
+          IsFulfilledByAmazon: true,
+          SubCondition: 'new',
+          ListingPrice: { CurrencyCode: 'USD', Amount: 13.9 },
+          Shipping: { CurrencyCode: 'USD', Amount: 0 },
+        },
       ],
     },
   };
@@ -129,6 +137,26 @@ describe('get_my_price', () => {
     });
     expect(out.buyBoxIsMine).toBe(true);
     expect(out.numberOfOffers).toBe(3);
+    expect(out.offers).toEqual([
+      {
+        sellerId: 'OTHER',
+        myOffer: false,
+        isBuyBoxWinner: false,
+        isFulfilledByAmazon: null,
+        subCondition: null,
+        listingPrice: null,
+        shipping: null,
+      },
+      {
+        sellerId: 'TESTSELLER',
+        myOffer: true,
+        isBuyBoxWinner: true,
+        isFulfilledByAmazon: true,
+        subCondition: 'new',
+        listingPrice: { amount: 13.9, currency: 'USD' },
+        shipping: { amount: 0, currency: 'USD' },
+      },
+    ]);
     expect(out.errors).toBeUndefined();
 
     for (const call of getMock.mock.calls) {
@@ -181,5 +209,27 @@ describe('get_my_price', () => {
     expect(out.buyBoxPrice).toBeNull();
     expect(out.buyBoxIsMine).toBe(false);
     expect(out.numberOfOffers).toBe(0);
+    expect(out.offers).toEqual([]);
+  });
+
+  it('reports the Buy Box as mine when any of my offers wins it', async () => {
+    getMock.mockImplementation(async (path: unknown) =>
+      String(path).startsWith('/listings/')
+        ? listing
+        : {
+            payload: {
+              ASIN: 'B000TEST01',
+              status: 'Success',
+              Offers: [
+                { SellerId: 'TESTSELLER', MyOffer: true, IsBuyBoxWinner: false },
+                { SellerId: 'TESTSELLER', MyOffer: true, IsBuyBoxWinner: true },
+              ],
+            },
+          }
+    );
+
+    const out = await run({ sellerSku: 'SKU-1' });
+
+    expect(out.buyBoxIsMine).toBe(true);
   });
 });

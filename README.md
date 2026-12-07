@@ -159,7 +159,7 @@ Add `.mcp.json` to your project root:
 ### Pricing
 | Tool | Description |
 |------|-------------|
-| `get_my_price` | Read-only. Your price, sale price, list price, min/max allowed price, listing status and issues for a SKU, plus Buy Box price, Buy Box ownership and offer count. Needs the "Product Listing" and "Pricing" SP-API roles. |
+| `get_my_price` | Read-only. Your price, sale price, list price, min/max allowed price, listing status and issues for a SKU, plus Buy Box price, Buy Box ownership, offer count and each offer's raw Buy Box flags (`offers`). Needs the "Product Listing" and "Pricing" SP-API roles. |
 
 ### Financial Reports
 | Tool | Description |

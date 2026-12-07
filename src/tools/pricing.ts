@@ -58,8 +58,13 @@ interface ItemOffersResponse {
       }>;
     };
     Offers?: Array<{
+      SellerId?: string;
       MyOffer?: boolean;
       IsBuyBoxWinner?: boolean;
+      IsFulfilledByAmazon?: boolean;
+      SubCondition?: string;
+      ListingPrice?: PricingMoney;
+      Shipping?: PricingMoney;
     }>;
   };
   errors?: Array<{ code?: string; message?: string; details?: string }>;
@@ -142,6 +147,21 @@ function toCallError(call: CallError['call'], role: string, error: unknown): Cal
   };
 }
 
+type ItemOffer = NonNullable<NonNullable<ItemOffersResponse['payload']>['Offers']>[number];
+
+// The raw per-offer flags buyBoxIsMine is derived from, so the result can be checked.
+function toOfferSummary(o: ItemOffer) {
+  return {
+    sellerId: o.SellerId ?? null,
+    myOffer: o.MyOffer ?? null,
+    isBuyBoxWinner: o.IsBuyBoxWinner ?? null,
+    isFulfilledByAmazon: o.IsFulfilledByAmazon ?? null,
+    subCondition: o.SubCondition ?? null,
+    listingPrice: o.ListingPrice ? money(o.ListingPrice.Amount, o.ListingPrice.CurrencyCode) : null,
+    shipping: o.Shipping ? money(o.Shipping.Amount, o.Shipping.CurrencyCode) : null,
+  };
+}
+
 // --- Tool ---
 
 export const pricingTools = [
@@ -151,8 +171,8 @@ export const pricingTools = [
       'READ-ONLY. For one seller SKU, return what the product sells for right now and whether that is ' +
       'what customers see: your price, sale price (with dates), list price, min/max allowed price, ' +
       'listing status and issues (Listings Items API), plus the Buy Box price, whether you hold the ' +
-      'Buy Box, and the offer count (Product Pricing API). If one call fails, the other part is still ' +
-      'returned and the failure is listed in "errors".',
+      "Buy Box, the offer count and each offer's raw Buy Box flags (Product Pricing API). If one " +
+      'call fails, the other part is still returned and the failure is listed in "errors".',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -193,6 +213,7 @@ export const pricingTools = [
         buyBoxPrice: null,
         buyBoxIsMine: null,
         numberOfOffers: null,
+        offers: null,
       };
 
       // 1. Listings Items API 2021-08-01
@@ -303,6 +324,7 @@ export const pricingTools = [
             result.buyBoxPrice = null;
             result.buyBoxIsMine = false;
             result.numberOfOffers = payload.Summary?.TotalOfferCount ?? 0;
+            result.offers = (payload.Offers ?? []).map(toOfferSummary);
             notes.push('Product Pricing reports no buyable offers for this ASIN right now.');
           } else if (payload?.status && payload.status !== 'Success') {
             const apiError = offers.errors?.[0];
@@ -331,10 +353,12 @@ export const pricingTools = [
               : null;
 
             const allOffers = payload?.Offers ?? [];
-            const myOffer = allOffers.find((o) => o.MyOffer === true);
+            // The seller can have more than one offer on the ASIN (e.g. FBA and FBM); any of them
+            // holding the Buy Box counts.
+            const myOffers = allOffers.filter((o) => o.MyOffer === true);
             const anyWinner = allOffers.some((o) => o.IsBuyBoxWinner === true);
-            if (myOffer) {
-              result.buyBoxIsMine = myOffer.IsBuyBoxWinner === true;
+            if (myOffers.length) {
+              result.buyBoxIsMine = myOffers.some((o) => o.IsBuyBoxWinner === true);
             } else if (anyWinner) {
               result.buyBoxIsMine = false;
             } else {
@@ -342,6 +366,7 @@ export const pricingTools = [
               notes.push('No Buy Box winner among the returned offers (Buy Box may be suppressed).');
             }
             result.numberOfOffers = payload?.Summary?.TotalOfferCount ?? allOffers.length;
+            result.offers = allOffers.map(toOfferSummary);
           }
         } catch (error) {
           errors.push(toCallError('itemOffers', 'Pricing', error));
