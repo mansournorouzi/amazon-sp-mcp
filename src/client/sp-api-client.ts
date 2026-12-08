@@ -7,6 +7,8 @@ export interface SPAPIRequestOptions {
   rateLimitCategory?: string;
   retries?: number;
   retryDelay?: number;
+  /** Read-only guard: when true, any method other than GET is refused before a request is sent. */
+  getOnly?: boolean;
 }
 
 export class SPAPIError extends Error {
@@ -97,15 +99,34 @@ export class SPAPIClient {
   private async request<T>(
     config: AxiosRequestConfig & SPAPIRequestOptions
   ): Promise<T> {
-    const { rateLimitCategory = 'default', retries = 3, retryDelay = 1000, ...axiosConfig } = config;
+    const {
+      rateLimitCategory = 'default',
+      retries = 3,
+      retryDelay = 1000,
+      getOnly = false,
+      ...axiosConfig
+    } = config;
 
-    // Acquire rate limit token before making request
+    // Enforced before the rate limiter and before any network I/O, so a read-only tool can never
+    // send a write, whatever its caller passes.
+    const method = (axiosConfig.method || 'GET').toUpperCase();
+    if (getOnly && method !== 'GET') {
+      throw new SPAPIError(
+        `Refused ${method} ${axiosConfig.url}: this request is restricted to GET (read-only).`,
+        undefined,
+        'READ_ONLY_VIOLATION',
+        false
+      );
+    }
+
     const rateLimiter = getRateLimiter(rateLimitCategory);
-    await rateLimiter.acquire();
 
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
+      // Acquire a rate-limit token for every attempt, retries included, so a retry cannot jump
+      // ahead of other queued calls in the same category and exceed Amazon's quota.
+      await rateLimiter.acquire();
       try {
         const response: AxiosResponse<T> = await this.client.request(axiosConfig);
         return response.data;

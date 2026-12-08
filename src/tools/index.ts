@@ -10,9 +10,10 @@ import { salesTools } from './sales.js';
 import { allReportTools } from './reports/index.js';
 import { catalogTools } from './catalog.js';
 import { financeTools } from './finances.js';
+import { pricingTools } from './pricing.js';
 
 // Combine all tools
-const allTools = [...orderTools, ...inventoryTools, ...salesTools, ...allReportTools, ...catalogTools, ...financeTools];
+const allTools = [...orderTools, ...inventoryTools, ...salesTools, ...allReportTools, ...catalogTools, ...financeTools, ...pricingTools];
 
 // Tool type for internal use
 interface Tool {
@@ -69,4 +70,4 @@ export function registerAllTools(server: Server): void {
 }
 
 // Export individual tool arrays for testing
-export { orderTools, inventoryTools, salesTools, allReportTools, catalogTools, financeTools };
+export { orderTools, inventoryTools, salesTools, allReportTools, catalogTools, financeTools, pricingTools };

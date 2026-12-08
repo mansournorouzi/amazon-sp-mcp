@@ -14,6 +14,7 @@ As of October 2023, Amazon SP-API no longer requires AWS IAM credentials. This s
 - **Orders**: Get orders, order details, and order items
 - **Inventory**: FBA inventory summary and detailed health metrics
 - **Sales**: Sales metrics by day/week/month with totals and averages
+- **Pricing (read-only)**: Current price of a SKU and whether customers see it (sale price, list price, listing status/issues, Buy Box)
 
 ### Financial Reports
 - **Reimbursements**: FBA reimbursements for lost/damaged inventory
@@ -154,6 +155,11 @@ Add `.mcp.json` to your project root:
 | Tool | Description |
 |------|-------------|
 | `get_sales_metrics` | Sales aggregates by day/week/month |
+
+### Pricing
+| Tool | Description |
+|------|-------------|
+| `get_my_price` | Read-only. Your price, sale price, list price, min/max allowed price, listing status and issues for a SKU, plus Buy Box price, Buy Box ownership, offer count and each offer's raw Buy Box flags (`offers`). Needs the "Product Listing" and "Pricing" SP-API roles. |
 
 ### Financial Reports
 | Tool | Description |

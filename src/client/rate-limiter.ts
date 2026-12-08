@@ -90,6 +90,12 @@ export const SP_API_RATE_LIMITS: Record<string, RateLimitConfig> = {
   // Catalog API
   catalog: { requestsPerSecond: 2, burstSize: 2 },
 
+  // Listings Items API (getListingsItem)
+  listingsItems: { requestsPerSecond: 5, burstSize: 10 },
+
+  // Product Pricing API v0 (getItemOffers)
+  itemOffers: { requestsPerSecond: 0.5, burstSize: 1 },
+
   // Finances API
   finances: { requestsPerSecond: 0.5, burstSize: 30 },
 
