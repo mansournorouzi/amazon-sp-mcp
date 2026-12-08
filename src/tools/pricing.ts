@@ -354,8 +354,11 @@ export const pricingTools = [
 
             const allOffers = payload?.Offers ?? [];
             // The seller can have more than one offer on the ASIN (e.g. FBA and FBM); any of them
-            // holding the Buy Box counts.
-            const myOffers = allOffers.filter((o) => o.MyOffer === true);
+            // holding the Buy Box counts. Amazon does not always send MyOffer (it was absent on a
+            // live single-offer FBA listing), so an offer from the configured seller ID counts too.
+            const myOffers = allOffers.filter(
+              (o) => o.MyOffer === true || o.SellerId === config.SELLER_ID
+            );
             const anyWinner = allOffers.some((o) => o.IsBuyBoxWinner === true);
             if (myOffers.length) {
               result.buyBoxIsMine = myOffers.some((o) => o.IsBuyBoxWinner === true);

@@ -232,4 +232,23 @@ describe('get_my_price', () => {
 
     expect(out.buyBoxIsMine).toBe(true);
   });
+
+  it('matches my offer by seller ID when Amazon omits MyOffer', async () => {
+    getMock.mockImplementation(async (path: unknown) =>
+      String(path).startsWith('/listings/')
+        ? listing
+        : {
+            payload: {
+              ASIN: 'B000TEST01',
+              status: 'Success',
+              Offers: [{ SellerId: 'TESTSELLER', IsBuyBoxWinner: true, IsFulfilledByAmazon: true }],
+            },
+          }
+    );
+
+    const out = await run({ sellerSku: 'SKU-1' });
+
+    expect(out.buyBoxIsMine).toBe(true);
+    expect(out.offers[0]).toMatchObject({ sellerId: 'TESTSELLER', myOffer: null, isBuyBoxWinner: true });
+  });
 });
