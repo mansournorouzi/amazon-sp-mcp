@@ -3,6 +3,12 @@ import { getConfig } from '../../config/index.js';
 import { getSPAPIClient } from '../../client/sp-api-client.js';
 import { downloadReportDocument } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
+import {
+  UNKNOWN_CURRENCY,
+  groupByCurrency,
+  headlineTotals,
+  parseAmount,
+} from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 import type { GetReportsResponse, Report } from '../../types/sp-api.js';
 
@@ -40,37 +46,114 @@ interface SettlementRecord {
   promotion_id: string;
 }
 
-// Group settlement rows by a key, summing the `amount` column. Shared by the transaction-type and
-// amount-type breakdowns so the aggregation logic lives in one place.
-function groupByAmount(
-  records: SettlementRecord[],
-  keyOf: (r: SettlementRecord) => string
-): Record<string, { count: number; amount: number }> {
-  return records.reduce(
-    (acc, r) => {
-      const type = keyOf(r) || 'Other';
-      if (!acc[type]) {
-        acc[type] = { count: 0, amount: 0 };
-      }
-      acc[type].count++;
-      acc[type].amount += parseFloat(r.amount) || 0;
-      return acc;
-    },
-    {} as Record<string, { count: number; amount: number }>
-  );
+// One settlement: its transaction rows plus the figures from Amazon's summary row.
+interface Settlement {
+  settlementId: string;
+  currency: string;
+  periodStart?: string;
+  periodEnd?: string;
+  depositDate?: string;
+  /** The payout Amazon states for the whole settlement; null when the file does not carry it. */
+  statedTotal: number | null;
+  transactions: Array<SettlementRecord & { value: number }>;
 }
+
+function sumValues(rows: Array<{ value: number }>): number {
+  return rows.reduce((sum, r) => sum + r.value, 0);
+}
+
+/**
+ * Turn one V2 flat file into settlements. Throws instead of defaulting to 0 when amounts cannot be
+ * read, so an unexpected file format can never be reported as a zero payout.
+ *
+ * The first row of each settlement is a summary: it alone carries the currency, deposit date and
+ * total-amount, and has no amount of its own. Every other row is a transaction.
+ */
+function parseSettlementFile(data: string): Settlement[] {
+  const rows = parseCSV<SettlementRecord>(data, { delimiter: '\t' });
+  if (rows.length === 0) {
+    throw new Error('The settlement file has no rows.');
+  }
+  if (!('amount' in rows[0]) || !('settlement_id' in rows[0])) {
+    throw new Error('Unexpected settlement file format: no "amount" or "settlement-id" column.');
+  }
+
+  const settlements = new Map<string, Settlement>();
+  for (const row of rows) {
+    if (!row.settlement_id) {
+      throw new Error('A settlement row has no settlement ID.');
+    }
+    let settlement = settlements.get(row.settlement_id);
+    if (!settlement) {
+      settlement = {
+        settlementId: row.settlement_id,
+        currency: UNKNOWN_CURRENCY,
+        statedTotal: null,
+        transactions: [],
+      };
+      settlements.set(row.settlement_id, settlement);
+    }
+
+    if (row.currency && settlement.currency === UNKNOWN_CURRENCY) {
+      settlement.currency = row.currency;
+    }
+    settlement.periodStart ||= row.settlement_start_date;
+    settlement.periodEnd ||= row.settlement_end_date;
+    settlement.depositDate ||= row.deposit_date;
+    settlement.statedTotal ??= parseAmount(row.total_amount);
+
+    if (!row.amount && !row.transaction_type) {
+      continue; // summary row
+    }
+    // A blank amount counts as 0; if it should not have, the check against total-amount shows it.
+    const value = row.amount ? parseAmount(row.amount) : 0;
+    if (value === null) {
+      throw new Error(`Unreadable amount "${row.amount}" in settlement ${row.settlement_id}.`);
+    }
+    settlement.transactions.push({ ...row, value });
+  }
+  return [...settlements.values()];
+}
+
+// Break transactions down by a key within each currency, so no line adds two currencies together.
+function breakdown(
+  settlements: Settlement[],
+  keyOf: (r: SettlementRecord) => string
+): Array<{ type: string; currency: string; count: number; amount: string }> {
+  return [...groupByCurrency(settlements, (s) => s.currency)]
+    .flatMap(([currency, group]) => {
+      const totals = new Map<string, { count: number; amount: number }>();
+      for (const r of group.flatMap((s) => s.transactions)) {
+        const type = keyOf(r) || 'Other';
+        const total = totals.get(type) ?? { count: 0, amount: 0 };
+        total.count++;
+        total.amount += r.value;
+        totals.set(type, total);
+      }
+      return [...totals].map(([type, t]) => ({
+        type,
+        currency,
+        count: t.count,
+        amount: t.amount.toFixed(2),
+      }));
+    })
+    .sort((a, b) => parseFloat(b.amount) - parseFloat(a.amount));
+}
+
+const periodOf = (r: Report): string => `${r.dataStartTime} -> ${r.dataEndTime}`;
 
 export const settlementTools = [
   {
     name: 'get_settlement_report',
     description:
-      'Get settlement reports showing payment disbursements (order sales, refunds, fees, other charges). Settlement reports are auto-generated by Amazon on its own disbursement schedule and CANNOT be requested on demand, so this lists the already-generated settlement reports created within the date range and aggregates them.',
+      'Get settlement reports showing payment disbursements (order sales, refunds, fees, other charges). Settlement reports are auto-generated by Amazon on its own disbursement schedule and CANNOT be requested on demand, so this lists the already-generated settlement reports created within the date range and aggregates them. Totals are kept separate per currency, and each settlement is checked against the payout total Amazon states for it.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         startDate: {
           type: 'string',
-          description: 'Start of the window (YYYY-MM-DD) for when settlement reports were generated',
+          description:
+            'Start of the window (YYYY-MM-DD) for when settlement reports were generated',
         },
         endDate: {
           type: 'string',
@@ -133,8 +216,7 @@ export const settlementTools = [
                     dateRange: { start: input.startDate, end: input.endDate },
                     settlementReportsFound: 0,
                   },
-                  note:
-                    "No settlement reports were generated by Amazon in this window. Settlement reports are produced on Amazon's disbursement schedule (typically every ~2 weeks) and cannot be requested on demand. Try a wider date range, or check back after the next settlement. For granular fee/charge data in the meantime, use get_financial_events.",
+                  note: "No settlement reports were generated by Amazon in this window. Settlement reports are produced on Amazon's disbursement schedule (typically every ~2 weeks) and cannot be requested on demand. Try a wider date range, or check back after the next settlement. For granular fee/charge data in the meantime, use get_financial_events.",
                 },
                 null,
                 2
@@ -144,19 +226,34 @@ export const settlementTools = [
         };
       }
 
-      // Download + parse each available settlement report and aggregate across them.
-      const records: SettlementRecord[] = [];
-      const reportsMeta: Array<{ reportId: string; period?: string }> = [];
-      const failedReports: Array<{ reportId: string; error: string }> = [];
-      // Amazon may expose both the V2 and non-V2 flat file for the same settlement; dedup by
-      // settlement_id so transactions are never counted twice in the totals.
-      const seenSettlements = new Set<string>();
+      // Amazon publishes every settlement twice: a V2 flat file and an older one. Only V2 has the
+      // `amount` column, so only V2 is read. The older file still proves that a settlement exists:
+      // one without a V2 file for the same period is reported below rather than silently left out.
+      const v2Reports = available.filter(
+        (r) => r.reportType === REPORT_TYPES.SETTLEMENT_FLAT_FILE_V2
+      );
+      const v2Periods = new Set(v2Reports.map(periodOf));
+      const failedReports: Array<{ reportId: string; error: string }> = available
+        .filter((r) => r.reportType !== REPORT_TYPES.SETTLEMENT_FLAT_FILE_V2)
+        .filter((r) => !v2Periods.has(periodOf(r)))
+        .map((r) => ({
+          reportId: r.reportId,
+          error: `No V2 settlement file was found for the period ${periodOf(r)}.`,
+        }));
 
-      for (const r of available) {
-        let parsed: SettlementRecord[];
+      // Download + parse each settlement file and aggregate across them.
+      const settlements = new Map<string, Settlement>();
+      const reportsMeta: Array<{ reportId: string; period?: string }> = [];
+
+      for (const r of v2Reports) {
         try {
           const data = await downloadReportDocument(r.reportDocumentId as string);
-          parsed = parseCSV<SettlementRecord>(data, { delimiter: '\t' });
+          for (const settlement of parseSettlementFile(data)) {
+            // The same settlement can be published again; never count it twice.
+            if (!settlements.has(settlement.settlementId)) {
+              settlements.set(settlement.settlementId, settlement);
+            }
+          }
         } catch (err) {
           // Record the failure and keep going so one flaky download does not discard the rest;
           // the failure is surfaced in the response (and the totals flagged) rather than hidden.
@@ -166,42 +263,58 @@ export const settlementTools = [
           });
           continue;
         }
-
-        const fresh = parsed.filter(
-          (rec) => !rec.settlement_id || !seenSettlements.has(rec.settlement_id)
-        );
-        for (const rec of fresh) {
-          if (rec.settlement_id) {
-            seenSettlements.add(rec.settlement_id);
-          }
-        }
-        records.push(...fresh);
         reportsMeta.push({
           reportId: r.reportId,
-          period:
-            r.dataStartTime && r.dataEndTime
-              ? `${r.dataStartTime} -> ${r.dataEndTime}`
-              : undefined,
+          period: r.dataStartTime && r.dataEndTime ? periodOf(r) : undefined,
         });
       }
 
-      const byTransactionType = groupByAmount(records, (r) => r.transaction_type);
-      const byAmountType = groupByAmount(records, (r) => r.amount_type);
+      const all = [...settlements.values()];
 
-      // Calculate totals
-      const totalPositive = records
-        .filter((r) => parseFloat(r.amount) > 0)
-        .reduce((sum, r) => sum + parseFloat(r.amount), 0);
+      const totalsByCurrency = [...groupByCurrency(all, (s) => s.currency)].map(
+        ([currency, group]) => {
+          const transactions = group.flatMap((s) => s.transactions);
+          return {
+            currency,
+            totalCredits: sumValues(transactions.filter((r) => r.value > 0)).toFixed(2),
+            totalDebits: sumValues(transactions.filter((r) => r.value < 0)).toFixed(2),
+            netAmount: sumValues(transactions).toFixed(2),
+          };
+        }
+      );
 
-      const totalNegative = records
-        .filter((r) => parseFloat(r.amount) < 0)
-        .reduce((sum, r) => sum + parseFloat(r.amount), 0);
+      const settlementSummaries = all.map((s) => {
+        const net = sumValues(s.transactions);
+        return {
+          settlementId: s.settlementId,
+          currency: s.currency,
+          periodStart: s.periodStart,
+          periodEnd: s.periodEnd,
+          depositDate: s.depositDate,
+          transactionCount: s.transactions.length,
+          netAmount: net.toFixed(2),
+          amazonStatedTotal: s.statedTotal?.toFixed(2) ?? null,
+          matchesAmazonTotal: s.statedTotal === null ? null : Math.abs(net - s.statedTotal) < 0.005,
+        };
+      });
 
-      const netAmount = totalPositive + totalNegative;
-      const currency = records.find((r) => r.currency)?.currency || 'USD';
-
-      // Get unique settlement IDs
-      const settlementIds = [...new Set(records.map((r) => r.settlement_id).filter(Boolean))];
+      const incomplete = failedReports.length > 0 || nextToken !== undefined;
+      const warnings: string[] = [];
+      if (failedReports.length > 0) {
+        warnings.push(
+          'One or more settlements could not be read (see failedReports); the totals exclude them and are incomplete. Retry, or widen the date range.'
+        );
+      }
+      if (nextToken !== undefined) {
+        warnings.push(
+          'There are more settlement reports than this tool reads at once; the totals are incomplete. Use a narrower date range.'
+        );
+      }
+      if (settlementSummaries.some((s) => s.matchesAmazonTotal !== true)) {
+        warnings.push(
+          'One or more settlements do not match, or could not be checked against, the total Amazon states (see matchesAmazonTotal). Do not use those amounts for bookkeeping without checking them.'
+        );
+      }
 
       return {
         content: [
@@ -211,49 +324,38 @@ export const settlementTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  settlementReportsFound: available.length,
-                  settlementCount: settlementIds.length,
-                  totalTransactions: records.length,
-                  currency,
-                  totalCredits: totalPositive.toFixed(2),
-                  totalDebits: totalNegative.toFixed(2),
-                  netAmount: netAmount.toFixed(2),
-                  ...(failedReports.length > 0 && {
+                  settlementReportsFound: v2Reports.length,
+                  settlementCount: all.length,
+                  totalTransactions: all.reduce((n, s) => n + s.transactions.length, 0),
+                  // No figure at all when nothing could be read: a "0.00" would look like a payout.
+                  ...headlineTotals(totalsByCurrency, {}),
+                  totalsByCurrency,
+                  ...(incomplete && {
                     incomplete: true,
                     failedReportCount: failedReports.length,
                   }),
                 },
+                ...(warnings.length > 0 && { warnings }),
+                settlements: settlementSummaries,
                 reports: reportsMeta,
-                ...(failedReports.length > 0 && {
-                  failedReports,
-                  warning:
-                    'One or more settlement reports failed to download; the totals above exclude them and are incomplete. Retry to pick up the missing reports.',
-                }),
-                byTransactionType: Object.entries(byTransactionType)
-                  .map(([type, data]) => ({
-                    type,
-                    count: data.count,
-                    amount: data.amount.toFixed(2),
-                  }))
-                  .sort((a, b) => parseFloat(b.amount) - parseFloat(a.amount)),
-                byAmountType: Object.entries(byAmountType)
-                  .map(([type, data]) => ({
-                    type,
-                    count: data.count,
-                    amount: data.amount.toFixed(2),
-                  }))
-                  .sort((a, b) => parseFloat(b.amount) - parseFloat(a.amount)),
-                settlementIds,
-                recentTransactions: records.slice(0, 50).map((r) => ({
-                  settlementId: r.settlement_id,
-                  postedDate: r.posted_date,
-                  transactionType: r.transaction_type,
-                  amountType: r.amount_type,
-                  amountDescription: r.amount_description,
-                  amount: r.amount,
-                  orderId: r.order_id,
-                  sku: r.sku,
-                })),
+                ...(failedReports.length > 0 && { failedReports }),
+                byTransactionType: breakdown(all, (r) => r.transaction_type),
+                byAmountType: breakdown(all, (r) => r.amount_type),
+                settlementIds: all.map((s) => s.settlementId),
+                recentTransactions: all
+                  .flatMap((s) => s.transactions.map((r) => ({ ...r, currency: s.currency })))
+                  .slice(0, 50)
+                  .map((r) => ({
+                    settlementId: r.settlement_id,
+                    postedDate: r.posted_date,
+                    transactionType: r.transaction_type,
+                    amountType: r.amount_type,
+                    amountDescription: r.amount_description,
+                    amount: r.amount,
+                    currency: r.currency,
+                    orderId: r.order_id,
+                    sku: r.sku,
+                  })),
               },
               null,
               2

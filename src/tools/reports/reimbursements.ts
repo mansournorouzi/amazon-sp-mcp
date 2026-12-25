@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
 import { requestAndDownloadReport } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
+import { groupByCurrency, headlineTotals } from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
 // Input schema
@@ -70,38 +71,38 @@ export const reimbursementTools = [
       const records = parseCSV<ReimbursementRecord>(data, { delimiter: '\t' });
 
       // Calculate summary statistics
-      const totalAmount = records.reduce(
-        (sum, r) => sum + (parseFloat(r.amount_total) || 0),
-        0
-      );
+      const byCurrency = [...groupByCurrency(records, (r) => r.currency_unit)];
+      const sumAmounts = (rows: ReimbursementRecord[]) =>
+        rows.reduce((sum, r) => sum + (parseFloat(r.amount_total) || 0), 0);
 
-      const byReason = records.reduce(
-        (acc, r) => {
-          const reason = r.reason || 'Unknown';
-          if (!acc[reason]) {
-            acc[reason] = { count: 0, amount: 0 };
-          }
-          acc[reason].count++;
-          acc[reason].amount += parseFloat(r.amount_total) || 0;
-          return acc;
-        },
-        {} as Record<string, { count: number; amount: number }>
-      );
+      const totalsByCurrency = byCurrency.map(([currency, rows]) => ({
+        currency,
+        count: rows.length,
+        totalAmount: { amount: sumAmounts(rows).toFixed(2), currencyCode: currency },
+      }));
 
-      const bySku = records.reduce(
-        (acc, r) => {
-          const sku = r.sku || 'Unknown';
-          if (!acc[sku]) {
-            acc[sku] = { count: 0, amount: 0, productName: r.product_name };
-          }
-          acc[sku].count++;
-          acc[sku].amount += parseFloat(r.amount_total) || 0;
-          return acc;
-        },
-        {} as Record<string, { count: number; amount: number; productName: string }>
-      );
+      // Break down within each currency, so no line adds two currencies together.
+      const breakdown = (keyOf: (r: ReimbursementRecord) => string) =>
+        byCurrency
+          .flatMap(([currency, rows]) => {
+            const groups = new Map<string, ReimbursementRecord[]>();
+            for (const r of rows) {
+              const key = keyOf(r) || 'Unknown';
+              groups.set(key, [...(groups.get(key) ?? []), r]);
+            }
+            return [...groups].map(([key, group]) => ({
+              key,
+              productName: group[0].product_name,
+              count: group.length,
+              currency,
+              amount: sumAmounts(group).toFixed(2),
+            }));
+          })
+          .sort((x, y) => parseFloat(y.amount) - parseFloat(x.amount));
 
-      const currency = records[0]?.currency_unit || 'USD';
+      const { totalAmount, mixedCurrencies, note } = headlineTotals(totalsByCurrency, {
+        totalAmount: { amount: '0.00', currencyCode: 'USD' },
+      });
 
       return {
         content: [
@@ -112,26 +113,25 @@ export const reimbursementTools = [
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
                   totalReimbursements: records.length,
-                  totalAmount: {
-                    amount: totalAmount.toFixed(2),
-                    currencyCode: currency,
-                  },
+                  totalAmount,
+                  mixedCurrencies,
+                  note,
+                  totalsByCurrency,
                 },
-                byReason: Object.entries(byReason)
-                  .map(([reason, data]) => ({
-                    reason,
-                    count: data.count,
-                    amount: data.amount.toFixed(2),
+                byReason: breakdown((r) => r.reason).map(({ key, count, currency, amount }) => ({
+                  reason: key,
+                  count,
+                  currency,
+                  amount,
+                })),
+                bySku: breakdown((r) => r.sku)
+                  .map(({ key, productName, count, currency, amount }) => ({
+                    sku: key,
+                    productName,
+                    count,
+                    currency,
+                    amount,
                   }))
-                  .sort((a, b) => parseFloat(b.amount) - parseFloat(a.amount)),
-                bySku: Object.entries(bySku)
-                  .map(([sku, data]) => ({
-                    sku,
-                    productName: data.productName,
-                    count: data.count,
-                    amount: data.amount.toFixed(2),
-                  }))
-                  .sort((a, b) => parseFloat(b.amount) - parseFloat(a.amount))
                   .slice(0, 20), // Top 20 SKUs
                 recentReimbursements: records.slice(0, 50).map((r) => ({
                   reimbursementId: r.reimbursement_id,
@@ -142,6 +142,7 @@ export const reimbursementTools = [
                   productName: r.product_name,
                   quantity: r.quantity_reimbursed_total,
                   amount: r.amount_total,
+                  currency: r.currency_unit,
                   amazonOrderId: r.amazon_order_id,
                   caseId: r.case_id,
                 })),

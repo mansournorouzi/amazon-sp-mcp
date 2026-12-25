@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
 import { requestAndDownloadReport } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
+import { groupByCurrency, headlineTotals } from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
 // Input schemas
@@ -93,6 +94,25 @@ interface LongTermStorageFeeRecord {
   volume_unit: string;
 }
 
+// Sum one numeric column. Amazon writes "--" for values it cannot estimate; those count as 0.
+function sumColumn<T>(rows: T[], valueOf: (row: T) => string): number {
+  return rows.reduce((sum, r) => sum + (parseFloat(valueOf(r)) || 0), 0);
+}
+
+// Split rows by currency and product size tier, so no line adds two currencies together.
+function groupByCurrencyAndTier<T extends { currency: string; product_size_tier: string }>(
+  records: T[]
+): Array<{ currency: string; tier: string; rows: T[] }> {
+  return [...groupByCurrency(records, (r) => r.currency)].flatMap(([currency, rows]) => {
+    const tiers = new Map<string, T[]>();
+    for (const r of rows) {
+      const tier = r.product_size_tier || 'Unknown';
+      tiers.set(tier, [...(tiers.get(tier) ?? []), r]);
+    }
+    return [...tiers].map(([tier, tierRows]) => ({ currency, tier, rows: tierRows }));
+  });
+}
+
 export const feeTools = [
   {
     name: 'get_fba_fee_estimates',
@@ -119,30 +139,17 @@ export const feeTools = [
       const records = parseCSV<FeeEstimateRecord>(data, { delimiter: '\t' });
 
       // Calculate summary statistics
-      const totalEstimatedFees = records.reduce(
-        (sum, r) => sum + (parseFloat(r.estimated_fee_total) || 0),
-        0
+      const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
+        ([currency, rows]) => {
+          const total = sumColumn(rows, (r) => r.estimated_fee_total);
+          return {
+            currency,
+            skuCount: rows.length,
+            totalEstimatedFees: total.toFixed(2),
+            averageFeePerSku: (total / rows.length).toFixed(2),
+          };
+        }
       );
-
-      const byProductSizeTier = records.reduce(
-        (acc, r) => {
-          const tier = r.product_size_tier || 'Unknown';
-          if (!acc[tier]) {
-            acc[tier] = { count: 0, avgFee: 0, totalFee: 0 };
-          }
-          acc[tier].count++;
-          acc[tier].totalFee += parseFloat(r.estimated_fee_total) || 0;
-          return acc;
-        },
-        {} as Record<string, { count: number; avgFee: number; totalFee: number }>
-      );
-
-      // Calculate averages
-      Object.values(byProductSizeTier).forEach((tier) => {
-        tier.avgFee = tier.count > 0 ? tier.totalFee / tier.count : 0;
-      });
-
-      const currency = records[0]?.currency || 'USD';
 
       return {
         content: [
@@ -152,24 +159,30 @@ export const feeTools = [
               {
                 summary: {
                   totalSkus: records.length,
-                  currency,
-                  totalEstimatedFees: totalEstimatedFees.toFixed(2),
-                  averageFeePerSku:
-                    records.length > 0 ? (totalEstimatedFees / records.length).toFixed(2) : '0.00',
+                  ...headlineTotals(totalsByCurrency, {
+                    totalEstimatedFees: '0.00',
+                    averageFeePerSku: '0.00',
+                  }),
+                  totalsByCurrency,
                 },
-                byProductSizeTier: Object.entries(byProductSizeTier)
-                  .map(([tier, data]) => ({
-                    tier,
-                    skuCount: data.count,
-                    averageFee: data.avgFee.toFixed(2),
-                    totalFee: data.totalFee.toFixed(2),
-                  }))
+                byProductSizeTier: groupByCurrencyAndTier(records)
+                  .map(({ currency, tier, rows }) => {
+                    const total = sumColumn(rows, (r) => r.estimated_fee_total);
+                    return {
+                      tier,
+                      currency,
+                      skuCount: rows.length,
+                      averageFee: (total / rows.length).toFixed(2),
+                      totalFee: total.toFixed(2),
+                    };
+                  })
                   .sort((a, b) => parseFloat(b.totalFee) - parseFloat(a.totalFee)),
                 feeEstimates: records.slice(0, 50).map((r) => ({
                   sku: r.sku,
                   asin: r.asin,
                   productName: r.product_name,
                   productSizeTier: r.product_size_tier,
+                  currency: r.currency,
                   yourPrice: r.your_price,
                   estimatedFeeTotal: r.estimated_fee_total,
                   feeBreakdown: {
@@ -236,31 +249,14 @@ export const feeTools = [
       const records = parseCSV<StorageFeeRecord>(data, { delimiter: '\t' });
 
       // Calculate summary statistics
-      const totalStorageFees = records.reduce(
-        (sum, r) => sum + (parseFloat(r.estimated_monthly_storage_fee) || 0),
-        0
-      );
+      const totalVolume = sumColumn(records, (r) => r.estimated_total_item_volume);
 
-      const totalVolume = records.reduce(
-        (sum, r) => sum + (parseFloat(r.estimated_total_item_volume) || 0),
-        0
+      const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
+        ([currency, rows]) => ({
+          currency,
+          totalStorageFees: sumColumn(rows, (r) => r.estimated_monthly_storage_fee).toFixed(2),
+        })
       );
-
-      const byProductSizeTier = records.reduce(
-        (acc, r) => {
-          const tier = r.product_size_tier || 'Unknown';
-          if (!acc[tier]) {
-            acc[tier] = { count: 0, totalFee: 0, totalVolume: 0 };
-          }
-          acc[tier].count++;
-          acc[tier].totalFee += parseFloat(r.estimated_monthly_storage_fee) || 0;
-          acc[tier].totalVolume += parseFloat(r.estimated_total_item_volume) || 0;
-          return acc;
-        },
-        {} as Record<string, { count: number; totalFee: number; totalVolume: number }>
-      );
-
-      const currency = records[0]?.currency || 'USD';
 
       return {
         content: [
@@ -271,16 +267,17 @@ export const feeTools = [
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
                   totalSkus: records.length,
-                  currency,
-                  totalStorageFees: totalStorageFees.toFixed(2),
+                  ...headlineTotals(totalsByCurrency, { totalStorageFees: '0.00' }),
+                  totalsByCurrency,
                   totalVolume: totalVolume.toFixed(2),
                 },
-                byProductSizeTier: Object.entries(byProductSizeTier)
-                  .map(([tier, data]) => ({
+                byProductSizeTier: groupByCurrencyAndTier(records)
+                  .map(({ currency, tier, rows }) => ({
                     tier,
-                    skuCount: data.count,
-                    totalFee: data.totalFee.toFixed(2),
-                    totalVolume: data.totalVolume.toFixed(2),
+                    currency,
+                    skuCount: rows.length,
+                    totalFee: sumColumn(rows, (r) => r.estimated_monthly_storage_fee).toFixed(2),
+                    totalVolume: sumColumn(rows, (r) => r.estimated_total_item_volume).toFixed(2),
                   }))
                   .sort((a, b) => parseFloat(b.totalFee) - parseFloat(a.totalFee)),
                 storageFees: records
@@ -301,6 +298,7 @@ export const feeTools = [
                     monthOfCharge: r.month_of_charge,
                     storageUtilizationRatio: r.storage_utilization_ratio,
                     baseRate: r.base_rate,
+                    currency: r.currency,
                     estimatedMonthlyStorageFee: r.estimated_monthly_storage_fee,
                   })),
               },
@@ -349,14 +347,17 @@ export const feeTools = [
       const records = parseCSV<LongTermStorageFeeRecord>(data, { delimiter: '\t' });
 
       // Calculate summary statistics
-      const total12MonthFees = records.reduce(
-        (sum, r) => sum + (parseFloat(r['12_mo_long_terms_storage_fee']) || 0),
-        0
-      );
-
-      const total6MonthFees = records.reduce(
-        (sum, r) => sum + (parseFloat(r['6_mo_long_terms_storage_fee']) || 0),
-        0
+      const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
+        ([currency, rows]) => {
+          const total12MonthFees = sumColumn(rows, (r) => r['12_mo_long_terms_storage_fee']);
+          const total6MonthFees = sumColumn(rows, (r) => r['6_mo_long_terms_storage_fee']);
+          return {
+            currency,
+            total12MonthFees: total12MonthFees.toFixed(2),
+            total6MonthFees: total6MonthFees.toFixed(2),
+            totalFees: (total12MonthFees + total6MonthFees).toFixed(2),
+          };
+        }
       );
 
       const totalAgedUnits12Mo = records.reduce(
@@ -369,8 +370,6 @@ export const feeTools = [
         0
       );
 
-      const currency = records[0]?.currency || 'USD';
-
       return {
         content: [
           {
@@ -380,10 +379,12 @@ export const feeTools = [
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
                   totalSkusWithLTSF: records.length,
-                  currency,
-                  total12MonthFees: total12MonthFees.toFixed(2),
-                  total6MonthFees: total6MonthFees.toFixed(2),
-                  totalFees: (total12MonthFees + total6MonthFees).toFixed(2),
+                  ...headlineTotals(totalsByCurrency, {
+                    total12MonthFees: '0.00',
+                    total6MonthFees: '0.00',
+                    totalFees: '0.00',
+                  }),
+                  totalsByCurrency,
                   totalAgedUnits12Mo,
                   totalAgedUnits6Mo,
                 },
@@ -402,6 +403,7 @@ export const feeTools = [
                     asin: r.asin,
                     productName: r.product_name,
                     condition: r.condition,
+                    currency: r.currency,
                     surchargeAgeTier: r.surcharge_age_tier,
                     perUnitVolume: r.per_unit_volume,
                     volumeUnit: r.volume_unit,
