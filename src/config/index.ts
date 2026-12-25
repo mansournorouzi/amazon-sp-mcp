@@ -27,7 +27,7 @@ export function validateConfig(): Config {
   const result = configSchema.safeParse(process.env);
 
   if (!result.success) {
-    const errors = result.error.errors.map((e) => `  - ${e.path.join('.')}: ${e.message}`);
+    const errors = result.error.issues.map((e) => `  - ${e.path.join('.')}: ${e.message}`);
     throw new Error(
       `Configuration validation failed:\n${errors.join('\n')}\n\n` +
         'Please ensure all required environment variables are set.\n' +
