@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
 import { requestAndDownloadReport } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
-import { groupByCurrency, headlineTotals } from '../../utils/money.js';
+import { groupByCurrency, headlineTotals, sumColumn } from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
 // Input schema
@@ -72,8 +72,7 @@ export const reimbursementTools = [
 
       // Calculate summary statistics
       const byCurrency = [...groupByCurrency(records, (r) => r.currency_unit)];
-      const sumAmounts = (rows: ReimbursementRecord[]) =>
-        rows.reduce((sum, r) => sum + (parseFloat(r.amount_total) || 0), 0);
+      const sumAmounts = (rows: ReimbursementRecord[]) => sumColumn(rows, 'amount_total');
 
       const totalsByCurrency = byCurrency.map(([currency, rows]) => ({
         currency,

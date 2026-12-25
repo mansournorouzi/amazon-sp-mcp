@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
 import { requestAndDownloadReport } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
-import { groupByCurrency, headlineTotals } from '../../utils/money.js';
+import { groupByCurrency, headlineTotals, sumColumn } from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
 // Input schemas
@@ -86,17 +86,17 @@ interface LongTermStorageFeeRecord {
   condition: string;
   per_unit_volume: string;
   currency: string;
-  qty_charged_12_mo_long_term_storage_fee: string;
-  '12_mo_long_terms_storage_fee': string;
-  qty_charged_6_mo_long_term_storage_fee: string;
-  '6_mo_long_terms_storage_fee': string;
-  surcharge_age_tier: string;
   volume_unit: string;
+  country: string;
+  qty_charged: string;
+  amount_charged: string;
+  surcharge_age_tier: string;
+  rate_surcharge: string;
 }
 
-// Sum one numeric column. Amazon writes "--" for values it cannot estimate; those count as 0.
-function sumColumn<T>(rows: T[], valueOf: (row: T) => string): number {
-  return rows.reduce((sum, r) => sum + (parseFloat(valueOf(r)) || 0), 0);
+// The reports hold several rows per product (one per month, warehouse or age tier).
+function countDistinct<T>(rows: T[], keyOf: (row: T) => string): number {
+  return new Set(rows.map(keyOf)).size;
 }
 
 // Split rows by currency and product size tier, so no line adds two currencies together.
@@ -141,7 +141,7 @@ export const feeTools = [
       // Calculate summary statistics
       const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
         ([currency, rows]) => {
-          const total = sumColumn(rows, (r) => r.estimated_fee_total);
+          const total = sumColumn(rows, 'estimated_fee_total');
           return {
             currency,
             skuCount: rows.length,
@@ -167,7 +167,7 @@ export const feeTools = [
                 },
                 byProductSizeTier: groupByCurrencyAndTier(records)
                   .map(({ currency, tier, rows }) => {
-                    const total = sumColumn(rows, (r) => r.estimated_fee_total);
+                    const total = sumColumn(rows, 'estimated_fee_total');
                     return {
                       tier,
                       currency,
@@ -249,12 +249,12 @@ export const feeTools = [
       const records = parseCSV<StorageFeeRecord>(data, { delimiter: '\t' });
 
       // Calculate summary statistics
-      const totalVolume = sumColumn(records, (r) => r.estimated_total_item_volume);
+      const totalVolume = sumColumn(records, 'estimated_total_item_volume');
 
       const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
         ([currency, rows]) => ({
           currency,
-          totalStorageFees: sumColumn(rows, (r) => r.estimated_monthly_storage_fee).toFixed(2),
+          totalStorageFees: sumColumn(rows, 'estimated_monthly_storage_fee').toFixed(2),
         })
       );
 
@@ -266,7 +266,7 @@ export const feeTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  totalSkus: records.length,
+                  totalSkus: countDistinct(records, (r) => r.fnsku),
                   ...headlineTotals(totalsByCurrency, { totalStorageFees: '0.00' }),
                   totalsByCurrency,
                   totalVolume: totalVolume.toFixed(2),
@@ -275,9 +275,9 @@ export const feeTools = [
                   .map(({ currency, tier, rows }) => ({
                     tier,
                     currency,
-                    skuCount: rows.length,
-                    totalFee: sumColumn(rows, (r) => r.estimated_monthly_storage_fee).toFixed(2),
-                    totalVolume: sumColumn(rows, (r) => r.estimated_total_item_volume).toFixed(2),
+                    skuCount: countDistinct(rows, (r) => r.fnsku),
+                    totalFee: sumColumn(rows, 'estimated_monthly_storage_fee').toFixed(2),
+                    totalVolume: sumColumn(rows, 'estimated_total_item_volume').toFixed(2),
                   }))
                   .sort((a, b) => parseFloat(b.totalFee) - parseFloat(a.totalFee)),
                 storageFees: records
@@ -313,7 +313,7 @@ export const feeTools = [
   {
     name: 'get_longterm_storage_fees',
     description:
-      'Get long-term storage fees (LTSF) for inventory stored over 365 days. Shows aged inventory charges to help identify products incurring extra storage costs.',
+      'Get the aged inventory surcharge (formerly long-term storage fees) that Amazon charged, by product and age tier. Covers one month per call: the range must be 31 days or less.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -330,6 +330,12 @@ export const feeTools = [
     },
     handler: async (params: unknown) => {
       const input = getStorageFeesSchema.parse(params);
+      const days = (Date.parse(input.endDate) - Date.parse(input.startDate)) / 86_400_000;
+      if (!(days >= 0 && days < 31)) {
+        throw new Error(
+          'Amazon provides this report for one month at a time: use a range of 1 to 31 days.'
+        );
+      }
       const config = getConfig();
 
       // Request and download the report
@@ -346,28 +352,23 @@ export const feeTools = [
       // Parse the CSV data
       const records = parseCSV<LongTermStorageFeeRecord>(data, { delimiter: '\t' });
 
-      // Calculate summary statistics
-      const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
-        ([currency, rows]) => {
-          const total12MonthFees = sumColumn(rows, (r) => r['12_mo_long_terms_storage_fee']);
-          const total6MonthFees = sumColumn(rows, (r) => r['6_mo_long_terms_storage_fee']);
-          return {
-            currency,
-            total12MonthFees: total12MonthFees.toFixed(2),
-            total6MonthFees: total6MonthFees.toFixed(2),
-            totalFees: (total12MonthFees + total6MonthFees).toFixed(2),
-          };
-        }
-      );
+      const charges = (rows: LongTermStorageFeeRecord[]) => ({
+        totalFees: sumColumn(rows, 'amount_charged').toFixed(2),
+        unitsCharged: sumColumn(rows, 'qty_charged'),
+      });
 
-      const totalAgedUnits12Mo = records.reduce(
-        (sum, r) => sum + (parseInt(r.qty_charged_12_mo_long_term_storage_fee) || 0),
-        0
-      );
+      const byCurrency = [...groupByCurrency(records, (r) => r.currency)];
+      const totalsByCurrency = byCurrency.map(([currency, rows]) => ({
+        currency,
+        ...charges(rows),
+      }));
 
-      const totalAgedUnits6Mo = records.reduce(
-        (sum, r) => sum + (parseInt(r.qty_charged_6_mo_long_term_storage_fee) || 0),
-        0
+      const byAgeTier = byCurrency.flatMap(([currency, rows]) =>
+        [...new Set(rows.map((r) => r.surcharge_age_tier))].map((tier) => ({
+          ageTier: tier || 'Unknown',
+          currency,
+          ...charges(rows.filter((r) => r.surcharge_age_tier === tier)),
+        }))
       );
 
       return {
@@ -378,24 +379,13 @@ export const feeTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  totalSkusWithLTSF: records.length,
-                  ...headlineTotals(totalsByCurrency, {
-                    total12MonthFees: '0.00',
-                    total6MonthFees: '0.00',
-                    totalFees: '0.00',
-                  }),
+                  totalSkusWithLTSF: countDistinct(records, (r) => r.sku),
+                  ...headlineTotals(totalsByCurrency, { totalFees: '0.00', unitsCharged: 0 }),
                   totalsByCurrency,
-                  totalAgedUnits12Mo,
-                  totalAgedUnits6Mo,
                 },
-                ltsfDetails: records
-                  .sort(
-                    (a, b) =>
-                      parseFloat(b['12_mo_long_terms_storage_fee'] || '0') +
-                      parseFloat(b['6_mo_long_terms_storage_fee'] || '0') -
-                      (parseFloat(a['12_mo_long_terms_storage_fee'] || '0') +
-                        parseFloat(a['6_mo_long_terms_storage_fee'] || '0'))
-                  )
+                byAgeTier,
+                ltsfDetails: [...records]
+                  .sort((a, b) => parseFloat(b.amount_charged) - parseFloat(a.amount_charged))
                   .slice(0, 50)
                   .map((r) => ({
                     snapshotDate: r.snapshot_date,
@@ -403,18 +393,14 @@ export const feeTools = [
                     asin: r.asin,
                     productName: r.product_name,
                     condition: r.condition,
+                    country: r.country,
+                    ageTier: r.surcharge_age_tier,
+                    quantityCharged: r.qty_charged,
+                    amountCharged: r.amount_charged,
                     currency: r.currency,
-                    surchargeAgeTier: r.surcharge_age_tier,
+                    surchargeRate: r.rate_surcharge,
                     perUnitVolume: r.per_unit_volume,
                     volumeUnit: r.volume_unit,
-                    charges12Month: {
-                      quantity: r.qty_charged_12_mo_long_term_storage_fee,
-                      fee: r['12_mo_long_terms_storage_fee'],
-                    },
-                    charges6Month: {
-                      quantity: r.qty_charged_6_mo_long_term_storage_fee,
-                      fee: r['6_mo_long_terms_storage_fee'],
-                    },
                   })),
               },
               null,

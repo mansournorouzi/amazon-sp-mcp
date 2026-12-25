@@ -66,6 +66,7 @@ export class TokenManager {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
+        timeout: 30_000,
       });
 
       const { access_token, expires_in } = response.data;

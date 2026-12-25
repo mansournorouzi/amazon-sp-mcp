@@ -29,6 +29,9 @@ export class SPAPIClient {
 
     this.client = axios.create({
       baseURL: config.SP_API_ENDPOINT,
+      // Without these a stalled or endless response would hang the tool call forever.
+      timeout: 60_000,
+      maxContentLength: 50 * 1024 * 1024,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'amazon-sp-mcp/1.0.0 (Language=TypeScript)',

@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
-import { requestAndDownloadReport } from '../../utils/report-poller.js';
+import {
+  requestAndDownloadReport,
+  requestReport,
+  streamReportDocument,
+} from '../../utils/report-poller.js';
+import { streamJsonArray } from '../../utils/json-array-stream.js';
+import { headlineTotals, groupByCurrency, sumColumn } from '../../utils/money.js';
 import { parseCSV } from '../../utils/csv-parser.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
@@ -16,9 +22,19 @@ const getSalesTrafficSchema = z.object({
     .optional(),
 });
 
+type ReportPeriod = 'DAY' | 'WEEK' | 'MONTH' | 'QUARTER';
+
 const getBrandAnalyticsSchema = z.object({
-  startDate: z.string().describe('Start date in YYYY-MM-DD format'),
-  endDate: z.string().describe('End date in YYYY-MM-DD format'),
+  startDate: z.string().describe('First day of the period in YYYY-MM-DD format'),
+  endDate: z.string().describe('Last day of the period in YYYY-MM-DD format'),
+  searchTerm: z.string().trim().min(1).optional().describe('Only terms containing this text'),
+  asin: z
+    .string()
+    .trim()
+    .min(1)
+    .toUpperCase()
+    .optional()
+    .describe('Only terms where this ASIN is among the most clicked'),
 });
 
 const getInventoryLedgerSchema = z.object({
@@ -26,45 +42,95 @@ const getInventoryLedgerSchema = z.object({
   endDate: z.string().describe('End date in YYYY-MM-DD format'),
 });
 
-// Sales & Traffic report record type
-interface SalesTrafficRecord {
-  date: string;
-  parent_asin: string;
-  child_asin: string;
-  sku: string;
-  title: string;
-  sessions: string;
-  session_percentage: string;
-  page_views: string;
-  page_views_percentage: string;
-  buy_box_percentage: string;
-  units_ordered: string;
-  units_ordered_b2b: string;
-  unit_session_percentage: string;
-  unit_session_percentage_b2b: string;
-  ordered_product_sales: string;
-  ordered_product_sales_b2b: string;
-  total_order_items: string;
-  total_order_items_b2b: string;
+// Sales & Traffic report (JSON). Only the fields used here; see sellerSalesAndTrafficReport.json in
+// github.com/amzn/selling-partner-api-models.
+interface Amount {
+  amount: number;
+  currencyCode: string;
 }
 
-// Brand Analytics Search Terms record type
-interface SearchTermsRecord {
-  reporting_date: string;
-  search_term: string;
-  search_frequency_rank: string;
-  clicked_asin_1: string;
-  clicked_asin_1_product_title: string;
-  clicked_asin_1_click_share: string;
-  clicked_asin_1_conversion_share: string;
-  clicked_asin_2: string;
-  clicked_asin_2_product_title: string;
-  clicked_asin_2_click_share: string;
-  clicked_asin_2_conversion_share: string;
-  clicked_asin_3: string;
-  clicked_asin_3_product_title: string;
-  clicked_asin_3_click_share: string;
-  clicked_asin_3_conversion_share: string;
+interface SalesTrafficReport {
+  salesAndTrafficByDate: Array<{
+    date: string;
+    salesByDate: { orderedProductSales: Amount; unitsOrdered: number; totalOrderItems: number };
+    trafficByDate: {
+      sessions: number;
+      pageViews: number;
+      buyBoxPercentage: number;
+      unitSessionPercentage: number;
+    };
+  }>;
+  salesAndTrafficByAsin: Array<{
+    parentAsin: string;
+    childAsin?: string;
+    sku?: string;
+    salesByAsin: { orderedProductSales: Amount; unitsOrdered: number; totalOrderItems: number };
+    trafficByAsin: {
+      sessions: number;
+      pageViews: number;
+      buyBoxPercentage: number;
+      unitSessionPercentage: number;
+    };
+  }>;
+}
+
+function parseSalesTrafficReport(data: string): SalesTrafficReport {
+  let report: Partial<SalesTrafficReport> | null;
+  try {
+    report = JSON.parse(data);
+  } catch {
+    throw new Error('Unexpected sales and traffic report format: it is not JSON.');
+  }
+  if (
+    !Array.isArray(report?.salesAndTrafficByDate) ||
+    !Array.isArray(report?.salesAndTrafficByAsin)
+  ) {
+    throw new Error('Unexpected sales and traffic report format: the data is missing.');
+  }
+  return report as SalesTrafficReport;
+}
+
+// Brand Analytics Search Terms row (JSON): one row per search term and clicked product
+interface SearchTermRow {
+  departmentName: string;
+  searchTerm: string;
+  searchFrequencyRank: number;
+  clickedAsin: string;
+  clickedItemName?: string;
+  clickShareRank: number;
+  clickShare: number; // fraction, 0 to 1
+  conversionShare: number; // fraction, 0 to 1
+}
+
+const MAX_SEARCH_TERMS = 100;
+const SEARCH_TERMS_TIMEOUT_MS = 10 * 60 * 1000;
+
+const DAY_MS = 86_400_000;
+
+// Strict: rejects impossible dates such as 2026-02-30, which Date would roll over to March.
+function parseDay(text: string): Date {
+  const date = new Date(`${text}T00:00:00Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== text) {
+    throw new Error(`Invalid date "${text}" (expected YYYY-MM-DD).`);
+  }
+  return date;
+}
+
+const isMonthStart = (d: Date) => d.getUTCDate() === 1;
+const isMonthEnd = (d: Date) => isMonthStart(new Date(d.getTime() + DAY_MS));
+
+/** The one Amazon reporting period these dates cover exactly, or null. */
+function reportPeriodOf(startDate: string, endDate: string): ReportPeriod | null {
+  const start = parseDay(startDate);
+  const end = parseDay(endDate);
+  const days = (end.getTime() - start.getTime()) / DAY_MS + 1;
+  if (days === 1) return 'DAY';
+  if (days === 7 && start.getUTCDay() === 0) return 'WEEK'; // Sunday to Saturday
+  if (isMonthStart(start) && isMonthEnd(end)) {
+    if (days >= 28 && days <= 31) return 'MONTH';
+    if (days >= 90 && days <= 92 && start.getUTCMonth() % 3 === 0) return 'QUARTER';
+  }
+  return null;
 }
 
 // Inventory Ledger record type
@@ -89,6 +155,56 @@ interface InventoryLedgerRecord {
   other_events: string;
   ending_warehouse_balance: string;
   unknown_events: string;
+  location: string;
+  store: string;
+}
+
+/** Sortable form of the ledger's dates: "11/2026" (monthly) or "11/30/2026" (daily). */
+function ledgerDateKey(date: string): string {
+  const parts = date.split('/');
+  const year = parts.pop();
+  if (!/^\d{4}$/.test(year ?? '') || parts.length < 1 || parts.length > 2) {
+    throw new Error(`Unexpected date "${date}" in the inventory ledger.`);
+  }
+  return [year, ...parts.map((p) => p.padStart(2, '0'))].join('-');
+}
+
+/**
+ * Stock at the start and end of the whole range. Each stock line (product, condition, place) has one
+ * row per day or month, so only its first opening and its last closing balance count.
+ */
+function ledgerBalances(records: InventoryLedgerRecord[]): { starting: number; ending: number } {
+  const lines = new Map<string, InventoryLedgerRecord[]>();
+  for (const r of records) {
+    const key = JSON.stringify([r.fnsku, r.msku, r.disposition, r.location, r.store]);
+    lines.set(key, [...(lines.get(key) ?? []), r]);
+  }
+  const first: InventoryLedgerRecord[] = [];
+  const last: InventoryLedgerRecord[] = [];
+  for (const rows of lines.values()) {
+    rows.sort((a, b) => ledgerDateKey(a.date).localeCompare(ledgerDateKey(b.date)));
+    first.push(rows[0]);
+    last.push(rows[rows.length - 1]);
+  }
+  return {
+    starting: sumColumn(first, 'starting_warehouse_balance'),
+    ending: sumColumn(last, 'ending_warehouse_balance'),
+  };
+}
+
+/** Movements as Amazon signs them: positive adds stock, negative (such as shipments) removes it. */
+function ledgerMovements(records: InventoryLedgerRecord[]) {
+  return {
+    receipts: sumColumn(records, 'receipts'),
+    customerShipments: sumColumn(records, 'customer_shipments'),
+    customerReturns: sumColumn(records, 'customer_returns'),
+    found: sumColumn(records, 'found'),
+    lost: sumColumn(records, 'lost'),
+    damaged: sumColumn(records, 'damaged'),
+    disposed: sumColumn(records, 'disposed'),
+    otherEvents: sumColumn(records, 'other_events'),
+    unknownEvents: sumColumn(records, 'unknown_events'),
+  };
 }
 
 export const analyticsTools = [
@@ -148,60 +264,27 @@ export const analyticsTools = [
         },
       });
 
-      // Parse the CSV data
-      const records = parseCSV<SalesTrafficRecord>(data, { delimiter: '\t' });
+      const report = parseSalesTrafficReport(data);
+      const byDate = report.salesAndTrafficByDate;
 
-      // Calculate summary statistics
-      const totalSessions = records.reduce((sum, r) => sum + (parseInt(r.sessions) || 0), 0);
-      const totalPageViews = records.reduce((sum, r) => sum + (parseInt(r.page_views) || 0), 0);
-      const totalUnitsOrdered = records.reduce(
-        (sum, r) => sum + (parseInt(r.units_ordered) || 0),
-        0
-      );
-      const totalSales = records.reduce(
-        (sum, r) => sum + (parseFloat(r.ordered_product_sales) || 0),
-        0
-      );
+      const sum = (pick: (d: (typeof byDate)[number]) => number) =>
+        byDate.reduce((total, d) => total + pick(d), 0);
 
-      const avgConversionRate =
-        totalSessions > 0 ? ((totalUnitsOrdered / totalSessions) * 100).toFixed(2) : '0.00';
+      // The totals come from the by-date rows. Sessions cannot be added up per product: one visit
+      // that opens two products counts for both.
+      const totalSessions = sum((d) => d.trafficByDate.sessions);
+      const totalUnitsOrdered = sum((d) => d.salesByDate.unitsOrdered);
 
-      // Get top performing products
-      const byAsin = records.reduce(
-        (acc, r) => {
-          const asin = r.parent_asin || r.child_asin || 'Unknown';
-          if (!acc[asin]) {
-            acc[asin] = {
-              title: r.title,
-              sessions: 0,
-              pageViews: 0,
-              unitsOrdered: 0,
-              sales: 0,
-              avgBuyBox: 0,
-              count: 0,
-            };
-          }
-          acc[asin].sessions += parseInt(r.sessions) || 0;
-          acc[asin].pageViews += parseInt(r.page_views) || 0;
-          acc[asin].unitsOrdered += parseInt(r.units_ordered) || 0;
-          acc[asin].sales += parseFloat(r.ordered_product_sales) || 0;
-          acc[asin].avgBuyBox += parseFloat(r.buy_box_percentage) || 0;
-          acc[asin].count++;
-          return acc;
-        },
-        {} as Record<
-          string,
-          {
-            title: string;
-            sessions: number;
-            pageViews: number;
-            unitsOrdered: number;
-            sales: number;
-            avgBuyBox: number;
-            count: number;
-          }
-        >
-      );
+      const salesByCurrency = [
+        ...groupByCurrency(byDate, (d) => d.salesByDate.orderedProductSales.currencyCode),
+      ].map(([currency, days]) => ({
+        currency,
+        totalSales: days
+          .reduce((total, d) => total + d.salesByDate.orderedProductSales.amount, 0)
+          .toFixed(2),
+      }));
+
+      const percent = (value: number) => `${value.toFixed(2)}%`;
 
       return {
         content: [
@@ -213,38 +296,46 @@ export const analyticsTools = [
                   dateRange: { start: input.startDate, end: input.endDate },
                   granularity: reportOptions,
                   totalSessions,
-                  totalPageViews,
+                  totalPageViews: sum((d) => d.trafficByDate.pageViews),
                   totalUnitsOrdered,
-                  totalSales: totalSales.toFixed(2),
-                  averageConversionRate: `${avgConversionRate}%`,
+                  totalOrderItems: sum((d) => d.salesByDate.totalOrderItems),
+                  ...headlineTotals(salesByCurrency, { totalSales: '0.00' }),
+                  averageConversionRate: percent(
+                    totalSessions > 0 ? (totalUnitsOrdered / totalSessions) * 100 : 0
+                  ),
+                  ...(byDate.length === 0 && {
+                    warning:
+                      'Amazon returned no data for these dates. The most recent days can still be missing.',
+                  }),
                 },
-                topProducts: Object.entries(byAsin)
-                  .map(([asin, data]) => ({
-                    asin,
-                    title: data.title,
-                    sessions: data.sessions,
-                    pageViews: data.pageViews,
-                    unitsOrdered: data.unitsOrdered,
-                    sales: data.sales.toFixed(2),
-                    conversionRate:
-                      data.sessions > 0
-                        ? ((data.unitsOrdered / data.sessions) * 100).toFixed(2) + '%'
-                        : '0.00%',
-                    avgBuyBoxPercentage:
-                      data.count > 0 ? (data.avgBuyBox / data.count).toFixed(2) + '%' : '0.00%',
-                  }))
-                  .sort((a, b) => parseFloat(b.sales) - parseFloat(a.sales))
-                  .slice(0, 20),
-                dailyData: records.slice(0, 30).map((r) => ({
-                  date: r.date,
-                  asin: r.parent_asin || r.child_asin,
-                  title: r.title,
-                  sessions: r.sessions,
-                  pageViews: r.page_views,
-                  buyBoxPercentage: r.buy_box_percentage,
-                  unitsOrdered: r.units_ordered,
-                  unitSessionPercentage: r.unit_session_percentage,
-                  orderedProductSales: r.ordered_product_sales,
+                topProducts: [...report.salesAndTrafficByAsin]
+                  .sort(
+                    (a, b) =>
+                      b.salesByAsin.orderedProductSales.amount -
+                      a.salesByAsin.orderedProductSales.amount
+                  )
+                  .slice(0, 20)
+                  .map((r) => ({
+                    asin: r.childAsin || r.parentAsin,
+                    parentAsin: r.parentAsin,
+                    sku: r.sku,
+                    sessions: r.trafficByAsin.sessions,
+                    pageViews: r.trafficByAsin.pageViews,
+                    unitsOrdered: r.salesByAsin.unitsOrdered,
+                    sales: r.salesByAsin.orderedProductSales.amount.toFixed(2),
+                    currency: r.salesByAsin.orderedProductSales.currencyCode,
+                    conversionRate: percent(r.trafficByAsin.unitSessionPercentage),
+                    buyBoxPercentage: percent(r.trafficByAsin.buyBoxPercentage),
+                  })),
+                dailyData: byDate.map((d) => ({
+                  date: d.date,
+                  sessions: d.trafficByDate.sessions,
+                  pageViews: d.trafficByDate.pageViews,
+                  buyBoxPercentage: percent(d.trafficByDate.buyBoxPercentage),
+                  unitsOrdered: d.salesByDate.unitsOrdered,
+                  conversionRate: percent(d.trafficByDate.unitSessionPercentage),
+                  sales: d.salesByDate.orderedProductSales.amount.toFixed(2),
+                  currency: d.salesByDate.orderedProductSales.currencyCode,
                 })),
               },
               null,
@@ -258,17 +349,26 @@ export const analyticsTools = [
   {
     name: 'get_search_terms_report',
     description:
-      'Get Brand Analytics search term report showing top search terms, search frequency rank, and click/conversion share by ASIN. Requires Brand Registry. Helps understand how customers find your products.',
+      'Get the Brand Analytics search term report: the most popular Amazon search terms with their rank and the click and conversion share of the most clicked products. Requires Brand Registry. The dates must cover exactly one period: a single day, a week from Sunday to Saturday, a calendar month, or a calendar quarter. Data appears 2 to 5 days after the period ends. The report covers all of Amazon and is very large, so filter by searchTerm or asin where possible; at most 100 terms are returned.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         startDate: {
           type: 'string',
-          description: 'Start date in YYYY-MM-DD format',
+          description: 'First day of the period in YYYY-MM-DD format',
         },
         endDate: {
           type: 'string',
-          description: 'End date in YYYY-MM-DD format',
+          description: 'Last day of the period in YYYY-MM-DD format',
+        },
+        searchTerm: {
+          type: 'string',
+          description: 'Only return search terms that contain this text',
+        },
+        asin: {
+          type: 'string',
+          description:
+            'Only return search terms where this ASIN is among the most clicked products',
         },
       },
       required: ['startDate', 'endDate'],
@@ -277,19 +377,67 @@ export const analyticsTools = [
       const input = getBrandAnalyticsSchema.parse(params);
       const config = getConfig();
 
-      // Request and download the report
-      const { data } = await requestAndDownloadReport(REPORT_TYPES.BRAND_ANALYTICS_SEARCH_TERMS, {
+      const reportPeriod = reportPeriodOf(input.startDate, input.endDate);
+      if (!reportPeriod) {
+        throw new Error(
+          'The dates must cover exactly one day, one week (Sunday to Saturday), one calendar month or one calendar quarter.'
+        );
+      }
+
+      const { reportDocumentId } = await requestReport(REPORT_TYPES.BRAND_ANALYTICS_SEARCH_TERMS, {
         dataStartTime: `${input.startDate}T00:00:00Z`,
         dataEndTime: `${input.endDate}T23:59:59Z`,
         marketplaceIds: [config.MARKETPLACE_ID],
+        reportOptions: { reportPeriod },
         pollOptions: {
-          maxWaitMs: 300000,
+          maxWaitMs: 600000,
           pollIntervalMs: 15000,
         },
       });
 
-      // Parse the CSV data
-      const records = parseCSV<SearchTermsRecord>(data, { delimiter: '\t' });
+      const wantedText = input.searchTerm?.toLowerCase();
+
+      // The rows of one term (one per clicked product) follow each other. Collect them into a term,
+      // keep the term if it matches, and stop reading as soon as there are enough.
+      const { terms, limitReached } = await streamReportDocument(
+        reportDocumentId,
+        async (chunks) => {
+          const terms: SearchTermRow[][] = [];
+          let current: SearchTermRow[] = [];
+          const finishTerm = () => {
+            if (
+              current.length > 0 &&
+              (!wantedText || current[0].searchTerm.toLowerCase().includes(wantedText)) &&
+              (!input.asin || current.some((r) => r.clickedAsin === input.asin))
+            ) {
+              terms.push(current);
+            }
+            current = [];
+          };
+
+          for await (const row of streamJsonArray<SearchTermRow>(
+            chunks,
+            'dataByDepartmentAndSearchTerm'
+          )) {
+            if (typeof row.searchTerm !== 'string') {
+              throw new Error('Unexpected search term report format: a row has no search term.');
+            }
+            if (
+              row.searchTerm !== current[0]?.searchTerm ||
+              row.departmentName !== current[0]?.departmentName
+            ) {
+              finishTerm();
+              if (terms.length >= MAX_SEARCH_TERMS) {
+                return { terms, limitReached: true };
+              }
+            }
+            current.push(row);
+          }
+          finishTerm();
+          return { terms, limitReached: false };
+        },
+        SEARCH_TERMS_TIMEOUT_MS
+      );
 
       return {
         content: [
@@ -299,32 +447,24 @@ export const analyticsTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  totalSearchTerms: records.length,
+                  reportPeriod,
+                  filter: { searchTerm: input.searchTerm, asin: input.asin },
+                  searchTermsReturned: terms.length,
+                  ...(limitReached && {
+                    limitReached: true,
+                    note: `Only the first ${MAX_SEARCH_TERMS} matching terms are shown; the report has more.`,
+                  }),
                 },
-                searchTerms: records.slice(0, 100).map((r) => ({
-                  reportingDate: r.reporting_date,
-                  searchTerm: r.search_term,
-                  searchFrequencyRank: r.search_frequency_rank,
-                  topClickedAsins: [
-                    r.clicked_asin_1 && {
-                      asin: r.clicked_asin_1,
-                      title: r.clicked_asin_1_product_title,
-                      clickShare: r.clicked_asin_1_click_share,
-                      conversionShare: r.clicked_asin_1_conversion_share,
-                    },
-                    r.clicked_asin_2 && {
-                      asin: r.clicked_asin_2,
-                      title: r.clicked_asin_2_product_title,
-                      clickShare: r.clicked_asin_2_click_share,
-                      conversionShare: r.clicked_asin_2_conversion_share,
-                    },
-                    r.clicked_asin_3 && {
-                      asin: r.clicked_asin_3,
-                      title: r.clicked_asin_3_product_title,
-                      clickShare: r.clicked_asin_3_click_share,
-                      conversionShare: r.clicked_asin_3_conversion_share,
-                    },
-                  ].filter(Boolean),
+                searchTerms: terms.map((rows) => ({
+                  searchTerm: rows[0].searchTerm,
+                  department: rows[0].departmentName,
+                  searchFrequencyRank: rows[0].searchFrequencyRank,
+                  topClickedAsins: rows.map((r) => ({
+                    asin: r.clickedAsin,
+                    title: r.clickedItemName,
+                    clickShare: `${(r.clickShare * 100).toFixed(2)}%`,
+                    conversionShare: `${(r.conversionShare * 100).toFixed(2)}%`,
+                  })),
                 })),
               },
               null,
@@ -338,7 +478,7 @@ export const analyticsTools = [
   {
     name: 'get_inventory_ledger',
     description:
-      'Get inventory ledger summary showing inventory movements including receipts, shipments, returns, adjustments, and balance changes over time. Helps track where inventory went.',
+      'Get inventory ledger summary showing inventory movements including receipts, shipments, returns, adjustments, and balance changes over time. Helps track where inventory went. Quantities are signed: negative means stock left, so customer shipments are negative.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -357,11 +497,21 @@ export const analyticsTools = [
       const input = getInventoryLedgerSchema.parse(params);
       const config = getConfig();
 
+      // By default Amazon answers per month, and returns nothing unless the range is made of whole
+      // months. Ask for daily rows in every other case.
+      const start = parseDay(input.startDate);
+      const end = parseDay(input.endDate);
+      if (end < start) {
+        throw new Error('The end date is before the start date.');
+      }
+      const timePeriod = isMonthStart(start) && isMonthEnd(end) ? 'MONTHLY' : 'DAILY';
+
       // Request and download the report
       const { data } = await requestAndDownloadReport(REPORT_TYPES.FBA_INVENTORY_LEDGER_SUMMARY, {
         dataStartTime: `${input.startDate}T00:00:00Z`,
         dataEndTime: `${input.endDate}T23:59:59Z`,
         marketplaceIds: [config.MARKETPLACE_ID],
+        reportOptions: { aggregatedByTimePeriod: timePeriod },
         pollOptions: {
           maxWaitMs: 300000,
           pollIntervalMs: 15000,
@@ -371,68 +521,11 @@ export const analyticsTools = [
       // Parse the CSV data
       const records = parseCSV<InventoryLedgerRecord>(data, { delimiter: '\t' });
 
-      // Calculate summary statistics
-      const totals = records.reduce(
-        (acc, r) => ({
-          receipts: acc.receipts + (parseInt(r.receipts) || 0),
-          customerShipments: acc.customerShipments + (parseInt(r.customer_shipments) || 0),
-          customerReturns: acc.customerReturns + (parseInt(r.customer_returns) || 0),
-          lost: acc.lost + (parseInt(r.lost) || 0),
-          damaged: acc.damaged + (parseInt(r.damaged) || 0),
-          disposed: acc.disposed + (parseInt(r.disposed) || 0),
-          found: acc.found + (parseInt(r.found) || 0),
-        }),
-        {
-          receipts: 0,
-          customerShipments: 0,
-          customerReturns: 0,
-          lost: 0,
-          damaged: 0,
-          disposed: 0,
-          found: 0,
-        }
-      );
-
-      // Group by ASIN
-      const byAsin = records.reduce(
-        (acc, r) => {
-          const asin = r.asin || 'Unknown';
-          if (!acc[asin]) {
-            acc[asin] = {
-              title: r.title,
-              startingBalance: 0,
-              endingBalance: 0,
-              receipts: 0,
-              shipments: 0,
-              returns: 0,
-              adjustments: 0,
-            };
-          }
-          acc[asin].startingBalance += parseInt(r.starting_warehouse_balance) || 0;
-          acc[asin].endingBalance += parseInt(r.ending_warehouse_balance) || 0;
-          acc[asin].receipts += parseInt(r.receipts) || 0;
-          acc[asin].shipments += parseInt(r.customer_shipments) || 0;
-          acc[asin].returns += parseInt(r.customer_returns) || 0;
-          acc[asin].adjustments +=
-            (parseInt(r.found) || 0) -
-            (parseInt(r.lost) || 0) -
-            (parseInt(r.damaged) || 0) -
-            (parseInt(r.disposed) || 0);
-          return acc;
-        },
-        {} as Record<
-          string,
-          {
-            title: string;
-            startingBalance: number;
-            endingBalance: number;
-            receipts: number;
-            shipments: number;
-            returns: number;
-            adjustments: number;
-          }
-        >
-      );
+      const byAsin = new Map<string, InventoryLedgerRecord[]>();
+      for (const r of records) {
+        const asin = r.asin || 'Unknown';
+        byAsin.set(asin, [...(byAsin.get(asin) ?? []), r]);
+      }
 
       return {
         content: [
@@ -442,22 +535,33 @@ export const analyticsTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  totalSkus: Object.keys(byAsin).length,
-                  totals,
+                  timePeriod,
+                  totalProducts: byAsin.size,
+                  totals: ledgerMovements(records),
+                  ...(records.length === 0 && {
+                    warning:
+                      'Amazon returned no ledger rows for these dates. This does not prove that nothing moved: the most recent days can still be missing.',
+                  }),
                 },
-                byAsin: Object.entries(byAsin)
-                  .map(([asin, data]) => ({
-                    asin,
-                    title: data.title,
-                    startingBalance: data.startingBalance,
-                    endingBalance: data.endingBalance,
-                    receipts: data.receipts,
-                    shipments: data.shipments,
-                    returns: data.returns,
-                    netAdjustments: data.adjustments,
-                  }))
-                  .sort((a, b) => b.shipments - a.shipments)
+                byAsin: [...byAsin]
+                  .map(([asin, rows]) => {
+                    const m = ledgerMovements(rows);
+                    const balances = ledgerBalances(rows);
+                    return {
+                      asin,
+                      title: rows[0].title,
+                      startingBalance: balances.starting,
+                      endingBalance: balances.ending,
+                      receipts: m.receipts,
+                      shipments: m.customerShipments,
+                      returns: m.customerReturns,
+                      netAdjustments:
+                        m.found + m.lost + m.damaged + m.disposed + m.otherEvents + m.unknownEvents,
+                    };
+                  })
+                  .sort((a, b) => a.shipments - b.shipments) // most shipped first
                   .slice(0, 30),
+                totalLedgerRows: records.length,
                 ledgerDetails: records.slice(0, 50).map((r) => ({
                   date: r.date,
                   asin: r.asin,
@@ -476,6 +580,7 @@ export const analyticsTools = [
                     damaged: r.damaged,
                     disposed: r.disposed,
                     other: r.other_events,
+                    unknown: r.unknown_events,
                   },
                 })),
               },

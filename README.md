@@ -162,14 +162,14 @@ Add `.mcp.json` to your project root:
 | `get_settlement_report` | Payment disbursement details |
 | `get_fba_fee_estimates` | Per-SKU fee breakdown |
 | `get_storage_fees` | Monthly storage charges |
-| `get_longterm_storage_fees` | LTSF for aged inventory (365+ days) |
+| `get_longterm_storage_fees` | Aged inventory surcharge by product and age tier (one month per call) |
 
 ### Analytics
 | Tool | Description |
 |------|-------------|
 | `get_sales_traffic_report` | Sessions, page views, conversion rates |
-| `get_search_terms_report` | Brand Analytics search terms (Brand Registry required) |
-| `get_inventory_ledger` | Inventory movement summary |
+| `get_search_terms_report` | Brand Analytics search terms, filter by term or ASIN; exactly one day, week (Sun-Sat), month or quarter (Brand Registry required) |
+| `get_inventory_ledger` | Inventory movement summary; quantities are signed (shipments are negative) |
 
 ## Example Queries
 

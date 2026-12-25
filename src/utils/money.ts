@@ -2,12 +2,38 @@
 export const UNKNOWN_CURRENCY = 'UNKNOWN';
 
 /**
- * Parse a report amount strictly. Returns null for anything that is not a plain decimal number, so
- * a value like "12,34" is reported instead of being silently truncated to 12 by parseFloat.
+ * Parse a report amount strictly: a plain decimal number, or one with thousands separators and a
+ * decimal point ("1,234.56"). Returns null for anything else, so a value like "12,34" is reported
+ * instead of being silently truncated to 12 by parseFloat.
  */
 export function parseAmount(value: string | undefined): number | null {
   const text = (value ?? '').trim();
+  if (/^[+-]?\d{1,3}(,\d{3})+\.\d+$/.test(text)) {
+    return Number(text.replace(/,/g, ''));
+  }
   return /^[+-]?(\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : null;
+}
+
+/**
+ * Sum one numeric report column. Blank and "--" (Amazon's "not available") count as 0. A missing
+ * column or an unreadable value throws, so a changed report format cannot pass as a 0.00 total.
+ */
+export function sumColumn<T>(rows: T[], column: keyof T & string): number {
+  return rows.reduce((sum, row) => {
+    const raw = row[column] as unknown as string | undefined;
+    if (raw === undefined) {
+      throw new Error(`Unexpected report format: no "${column}" column.`);
+    }
+    const text = raw.trim();
+    if (text === '' || text === '--') {
+      return sum;
+    }
+    const value = parseAmount(text);
+    if (value === null) {
+      throw new Error(`Unreadable value "${text}" in report column "${column}".`);
+    }
+    return sum + value;
+  }, 0);
 }
 
 /** Split rows by currency. Amounts in different currencies must never be added together. */

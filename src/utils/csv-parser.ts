@@ -63,9 +63,29 @@ export function parseCSV<T = Record<string, string>>(
 }
 
 /**
- * Parse a single CSV line, handling quoted values
+ * Split one line into fields.
+ *
+ * Amazon's tab-delimited reports contain bare quotes in ordinary text (a product called `12" Pan`),
+ * so for tabs a quote only counts when it wraps the whole field; otherwise it is kept as text.
+ * Treating it as an opening quote would swallow the following columns, amounts included.
  */
 function parseCSVLine(line: string, delimiter: string): string[] {
+  if (delimiter === '\t') {
+    return line
+      .split('\t')
+      .map((field) =>
+        field.length >= 2 && field.startsWith('"') && field.endsWith('"')
+          ? field.slice(1, -1).replace(/""/g, '"')
+          : field
+      );
+  }
+  return parseQuotedLine(line, delimiter);
+}
+
+/**
+ * Parse a single CSV line, handling quoted values
+ */
+function parseQuotedLine(line: string, delimiter: string): string[] {
   const values: string[] = [];
   let current = '';
   let inQuotes = false;
@@ -138,7 +158,8 @@ export function parseCSVRow<T>(
         result[key] = parseFloat(value) || 0;
         break;
       case 'boolean':
-        result[key] = value.toLowerCase() === 'true' || value === '1' || value.toLowerCase() === 'yes';
+        result[key] =
+          value.toLowerCase() === 'true' || value === '1' || value.toLowerCase() === 'yes';
         break;
       case 'date':
         result[key] = new Date(value);
