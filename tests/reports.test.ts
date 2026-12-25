@@ -184,6 +184,36 @@ describe('get_settlement_report', () => {
     expect(out.warnings).toHaveLength(1);
   });
 
+  it('reports a missing V2 file even when another settlement has the same period', async () => {
+    files = { us: v2File('S1', 'USD', '100.00', ['100.00']) };
+    listed = [
+      { type: V2, doc: 'us' },
+      { type: V1, doc: 'old' },
+      { type: V1, doc: 'old2' },
+    ];
+
+    expect((await run('get_settlement_report')).summary).toMatchObject({
+      incomplete: true,
+      failedReportCount: 1,
+    });
+  });
+
+  it('prefers the copy that matches the total Amazon states', async () => {
+    files = {
+      bad: v2File('S1', 'USD', '100.00', ['60.00']),
+      good: v2File('S1', 'USD', '100.00', ['100.00']),
+    };
+    for (const order of [
+      ['bad', 'good'],
+      ['good', 'bad'],
+    ]) {
+      listed = order.map((doc) => ({ type: V2, doc }));
+      const out = await run('get_settlement_report');
+      expect(out.summary.netAmount).toBe('100.00');
+      expect(out.warnings).toBeUndefined();
+    }
+  });
+
   it('accepts a transaction row with a blank amount', async () => {
     files = { us: v2File('S1', 'USD', '100.00', ['100.00', '']) };
     listed = [{ type: V2, doc: 'us' }];
@@ -281,9 +311,15 @@ describe('report totals per currency', () => {
     const mixed = await run('get_fba_reimbursements');
     expect(mixed.summary.totalAmount).toBeUndefined();
     expect(mixed.bySku.map((r: any) => [r.currency, r.amount])).toEqual([
-      ['MXN', '50.00'],
       ['USD', '12.50'],
+      ['MXN', '50.00'],
     ]);
+
+    const many = Array.from({ length: 21 }, (_, i) => [`M${i}`, 'Lost', 'MXN', '500.00']);
+    files = { only: tsv(header, ...many, ['A', 'Lost', 'USD', '100.00']) };
+    const top = (await run('get_fba_reimbursements')).bySku;
+    expect(top).toHaveLength(21);
+    expect(top[20]).toMatchObject({ sku: 'A', currency: 'USD' });
 
     files = { only: tsv(header, ['A', 'Lost', 'USD', '12.50']) };
     expect((await run('get_fba_reimbursements')).summary.totalAmount).toEqual({

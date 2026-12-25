@@ -100,6 +100,16 @@ export const reimbursementTools = [
           })
           .sort((x, y) => parseFloat(y.amount) - parseFloat(x.amount));
 
+      const skuTotals = breakdown((r) => r.sku).map(
+        ({ key, productName, count, currency, amount }) => ({
+          sku: key,
+          productName,
+          count,
+          currency,
+          amount,
+        })
+      );
+
       const { totalAmount, mixedCurrencies, note } = headlineTotals(totalsByCurrency, {
         totalAmount: { amount: '0.00', currencyCode: 'USD' },
       });
@@ -124,15 +134,10 @@ export const reimbursementTools = [
                   currency,
                   amount,
                 })),
-                bySku: breakdown((r) => r.sku)
-                  .map(({ key, productName, count, currency, amount }) => ({
-                    sku: key,
-                    productName,
-                    count,
-                    currency,
-                    amount,
-                  }))
-                  .slice(0, 20), // Top 20 SKUs
+                // Top 20 SKUs of each currency: amounts in different currencies cannot be ranked.
+                bySku: byCurrency.flatMap(([topCurrency]) =>
+                  skuTotals.filter((r) => r.currency === topCurrency).slice(0, 20)
+                ),
                 recentReimbursements: records.slice(0, 50).map((r) => ({
                   reimbursementId: r.reimbursement_id,
                   approvalDate: r.approval_date,

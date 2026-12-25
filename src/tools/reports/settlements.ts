@@ -115,6 +115,13 @@ function parseSettlementFile(data: string): Settlement[] {
   return [...settlements.values()];
 }
 
+/** Whether the rows add up to the total Amazon states; null when Amazon states none. */
+function matchesStatedTotal(s: Settlement): boolean | null {
+  return s.statedTotal === null
+    ? null
+    : Math.abs(sumValues(s.transactions) - s.statedTotal) < 0.005;
+}
+
 // Break transactions down by a key within each currency, so no line adds two currencies together.
 function breakdown(
   settlements: Settlement[],
@@ -232,14 +239,26 @@ export const settlementTools = [
       const v2Reports = available.filter(
         (r) => r.reportType === REPORT_TYPES.SETTLEMENT_FLAT_FILE_V2
       );
-      const v2Periods = new Set(v2Reports.map(periodOf));
-      const failedReports: Array<{ reportId: string; error: string }> = available
-        .filter((r) => r.reportType !== REPORT_TYPES.SETTLEMENT_FLAT_FILE_V2)
-        .filter((r) => !v2Periods.has(periodOf(r)))
-        .map((r) => ({
-          reportId: r.reportId,
-          error: `No V2 settlement file was found for the period ${periodOf(r)}.`,
-        }));
+      // Files are counted per period, because two settlements can share the same period.
+      const unmatchedV2 = new Map<string, number>();
+      for (const r of v2Reports) {
+        unmatchedV2.set(periodOf(r), (unmatchedV2.get(periodOf(r)) ?? 0) + 1);
+      }
+      const failedReports: Array<{ reportId: string; error: string }> = [];
+      for (const r of available) {
+        if (r.reportType === REPORT_TYPES.SETTLEMENT_FLAT_FILE_V2) {
+          continue;
+        }
+        const left = unmatchedV2.get(periodOf(r)) ?? 0;
+        if (left > 0) {
+          unmatchedV2.set(periodOf(r), left - 1);
+        } else {
+          failedReports.push({
+            reportId: r.reportId,
+            error: `A settlement for the period ${periodOf(r)} has no V2 file.`,
+          });
+        }
+      }
 
       // Download + parse each settlement file and aggregate across them.
       const settlements = new Map<string, Settlement>();
@@ -249,8 +268,10 @@ export const settlementTools = [
         try {
           const data = await downloadReportDocument(r.reportDocumentId as string);
           for (const settlement of parseSettlementFile(data)) {
-            // The same settlement can be published again; never count it twice.
-            if (!settlements.has(settlement.settlementId)) {
+            // The same settlement can be published again; never count it twice. Keep the first
+            // copy unless only the later one adds up to the total Amazon states.
+            const known = settlements.get(settlement.settlementId);
+            if (!known || (!matchesStatedTotal(known) && matchesStatedTotal(settlement))) {
               settlements.set(settlement.settlementId, settlement);
             }
           }
@@ -294,7 +315,7 @@ export const settlementTools = [
           transactionCount: s.transactions.length,
           netAmount: net.toFixed(2),
           amazonStatedTotal: s.statedTotal?.toFixed(2) ?? null,
-          matchesAmazonTotal: s.statedTotal === null ? null : Math.abs(net - s.statedTotal) < 0.005,
+          matchesAmazonTotal: matchesStatedTotal(s),
         };
       });
 
@@ -302,7 +323,7 @@ export const settlementTools = [
       const warnings: string[] = [];
       if (failedReports.length > 0) {
         warnings.push(
-          'One or more settlements could not be read (see failedReports); the totals exclude them and are incomplete. Retry, or widen the date range.'
+          'One or more settlements could not be read (see failedReports); the totals may be incomplete. Retry, or widen the date range.'
         );
       }
       if (nextToken !== undefined) {
