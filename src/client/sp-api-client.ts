@@ -193,6 +193,16 @@ export class SPAPIClient {
         return new SPAPIError(errorMessage, status, errorCode, false);
       }
 
+      // Our own timeout. Only a GET is repeated: repeating createReport could start a second report.
+      if (error.code === 'ECONNABORTED') {
+        return new SPAPIError(
+          'Amazon did not answer in time.',
+          undefined,
+          'TIMEOUT',
+          (error.config?.method ?? 'get').toLowerCase() === 'get'
+        );
+      }
+
       // Network errors (retryable)
       if (error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT') {
         return new SPAPIError(

@@ -162,7 +162,7 @@ Add `.mcp.json` to your project root:
 | `get_settlement_report` | Payment disbursement details |
 | `get_fba_fee_estimates` | Per-SKU fee breakdown |
 | `get_storage_fees` | Monthly storage charges |
-| `get_longterm_storage_fees` | Aged inventory surcharge by product and age tier (one month per call) |
+| `get_longterm_storage_fees` | Aged inventory surcharge by product and age tier (both dates in one calendar month) |
 
 ### Analytics
 | Tool | Description |

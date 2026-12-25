@@ -68,7 +68,10 @@ export const reimbursementTools = [
       });
 
       // Parse the CSV data
-      const records = parseCSV<ReimbursementRecord>(data, { delimiter: '\t' });
+      const records = parseCSV<ReimbursementRecord>(data, {
+        delimiter: '\t',
+        requiredColumns: ['amount_total'],
+      });
 
       // Calculate summary statistics
       const byCurrency = [...groupByCurrency(records, (r) => r.currency_unit)];

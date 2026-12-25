@@ -204,6 +204,8 @@ function ledgerMovements(records: InventoryLedgerRecord[]) {
     disposed: sumColumn(records, 'disposed'),
     otherEvents: sumColumn(records, 'other_events'),
     unknownEvents: sumColumn(records, 'unknown_events'),
+    removals: sumColumn(records, 'vendor_returns'),
+    warehouseTransfers: sumColumn(records, 'warehouse_transfer_in_out'),
   };
 }
 
@@ -284,6 +286,15 @@ export const analyticsTools = [
           .toFixed(2),
       }));
 
+      const lastDate = byDate
+        .map((d) => d.date)
+        .sort()
+        .at(-1);
+      const daysMissing =
+        reportOptions.dateGranularity === 'DAY' &&
+        lastDate !== undefined &&
+        lastDate < input.endDate;
+
       const percent = (value: number) => `${value.toFixed(2)}%`;
 
       return {
@@ -306,6 +317,9 @@ export const analyticsTools = [
                   ...(byDate.length === 0 && {
                     warning:
                       'Amazon returned no data for these dates. The most recent days can still be missing.',
+                  }),
+                  ...(daysMissing && {
+                    warning: `The data ends on ${lastDate}; the totals leave out the days after it.`,
                   }),
                 },
                 topProducts: [...report.salesAndTrafficByAsin]
@@ -452,7 +466,7 @@ export const analyticsTools = [
                   searchTermsReturned: terms.length,
                   ...(limitReached && {
                     limitReached: true,
-                    note: `Only the first ${MAX_SEARCH_TERMS} matching terms are shown; the report has more.`,
+                    note: `Only the first ${MAX_SEARCH_TERMS} matching terms are shown; there may be more.`,
                   }),
                 },
                 searchTerms: terms.map((rows) => ({
@@ -504,12 +518,22 @@ export const analyticsTools = [
       if (end < start) {
         throw new Error('The end date is before the start date.');
       }
-      const timePeriod = isMonthStart(start) && isMonthEnd(end) ? 'MONTHLY' : 'DAILY';
+      const now = Date.now();
+      if (start.getTime() > now) {
+        throw new Error('The start date is in the future.');
+      }
+      // A month that is not over, or only just, has no monthly row yet, but it does have daily rows.
+      const settled = now - end.getTime() > 4 * DAY_MS;
+      const timePeriod = settled && isMonthStart(start) && isMonthEnd(end) ? 'MONTHLY' : 'DAILY';
+      // Never ask for a time that is still to come.
+      const lastMoment = Math.min(end.getTime() + DAY_MS - 1000, now);
+      const dataEndTime = new Date(lastMoment).toISOString().replace(/\.\d+Z$/, 'Z');
+      const endDate = dataEndTime.slice(0, 10);
 
       // Request and download the report
       const { data } = await requestAndDownloadReport(REPORT_TYPES.FBA_INVENTORY_LEDGER_SUMMARY, {
         dataStartTime: `${input.startDate}T00:00:00Z`,
-        dataEndTime: `${input.endDate}T23:59:59Z`,
+        dataEndTime,
         marketplaceIds: [config.MARKETPLACE_ID],
         reportOptions: { aggregatedByTimePeriod: timePeriod },
         pollOptions: {
@@ -519,7 +543,20 @@ export const analyticsTools = [
       });
 
       // Parse the CSV data
-      const records = parseCSV<InventoryLedgerRecord>(data, { delimiter: '\t' });
+      const records = parseCSV<InventoryLedgerRecord>(data, {
+        delimiter: '\t',
+        requiredColumns: [
+          'date',
+          'starting_warehouse_balance',
+          'customer_shipments',
+          'ending_warehouse_balance',
+        ],
+      });
+
+      const lastPeriod = records
+        .map((r) => ledgerDateKey(r.date))
+        .sort()
+        .at(-1);
 
       const byAsin = new Map<string, InventoryLedgerRecord[]>();
       for (const r of records) {
@@ -536,17 +573,23 @@ export const analyticsTools = [
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
                   timePeriod,
+                  lastPeriodWithData: lastPeriod,
                   totalProducts: byAsin.size,
                   totals: ledgerMovements(records),
                   ...(records.length === 0 && {
                     warning:
                       'Amazon returned no ledger rows for these dates. This does not prove that nothing moved: the most recent days can still be missing.',
                   }),
+                  ...(lastPeriod !== undefined &&
+                    lastPeriod < endDate.slice(0, lastPeriod.length) && {
+                      warning: `The ledger has no rows after ${lastPeriod}. Later movements can still be missing, and the ending balance is from that date.`,
+                    }),
                 },
                 byAsin: [...byAsin]
                   .map(([asin, rows]) => {
                     const m = ledgerMovements(rows);
                     const balances = ledgerBalances(rows);
+                    const explained = Object.values(m).reduce((total, n) => total + n, 0);
                     return {
                       asin,
                       title: rows[0].title,
@@ -557,6 +600,10 @@ export const analyticsTools = [
                       returns: m.customerReturns,
                       netAdjustments:
                         m.found + m.lost + m.damaged + m.disposed + m.otherEvents + m.unknownEvents,
+                      removals: m.removals,
+                      warehouseTransfers: m.warehouseTransfers,
+                      // What the movements above do not explain, such as stock between warehouses.
+                      unexplainedChange: balances.ending - balances.starting - explained,
                     };
                   })
                   .sort((a, b) => a.shipments - b.shipments) // most shipped first
@@ -571,6 +618,7 @@ export const analyticsTools = [
                   disposition: r.disposition,
                   startingBalance: r.starting_warehouse_balance,
                   endingBalance: r.ending_warehouse_balance,
+                  inTransitBetweenWarehouses: r.in_transit_between_warehouses,
                   movements: {
                     receipts: r.receipts,
                     customerShipments: r.customer_shipments,
@@ -581,6 +629,8 @@ export const analyticsTools = [
                     disposed: r.disposed,
                     other: r.other_events,
                     unknown: r.unknown_events,
+                    removals: r.vendor_returns,
+                    warehouseTransfers: r.warehouse_transfer_in_out,
                   },
                 })),
               },

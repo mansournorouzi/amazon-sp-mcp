@@ -7,13 +7,19 @@ export interface CSVParseOptions {
   delimiter?: string;
   hasHeader?: boolean;
   trimValues?: boolean;
+  /**
+   * Columns (normalized names) the caller cannot do without. A header that lacks one, or a row too
+   * short to reach one, throws. Also checked when there are no rows, so that some other document is
+   * not mistaken for an empty report.
+   */
+  requiredColumns?: string[];
 }
 
 export function parseCSV<T = Record<string, string>>(
   csvData: string,
   options: CSVParseOptions = {}
 ): T[] {
-  const { delimiter = '\t', hasHeader = true, trimValues = true } = options;
+  const { delimiter = '\t', hasHeader = true, trimValues = true, requiredColumns = [] } = options;
 
   const lines = csvData.split(/\r?\n/).filter((line) => line.trim().length > 0);
 
@@ -29,6 +35,12 @@ export function parseCSV<T = Record<string, string>>(
     ? parseCSVLine(headerLine, delimiter).map((h) => normalizeHeader(h))
     : [];
 
+  const missing = requiredColumns.filter((column) => !headers.includes(column));
+  if (missing.length > 0) {
+    throw new Error(`Unexpected report format: no "${missing.join('", "')}" column.`);
+  }
+  const fieldsNeeded = Math.max(0, ...requiredColumns.map((c) => headers.indexOf(c) + 1));
+
   // Parse data rows
   const results: T[] = [];
 
@@ -37,6 +49,10 @@ export function parseCSV<T = Record<string, string>>(
 
     if (values.length === 0) {
       continue;
+    }
+
+    if (values.length < fieldsNeeded) {
+      throw new Error('Unexpected report format: a row is cut short.');
     }
 
     const row: Record<string, string> = {};

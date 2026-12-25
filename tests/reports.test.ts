@@ -306,8 +306,8 @@ describe('report totals per currency', () => {
     files = {
       only: tsv(
         ['sku', 'product-size-tier', cur, amt, ...extra],
-        ['A', 'Std', 'MXN', '225.50'],
-        ['B', 'Std', 'USD', '4.41']
+        ['A', 'Std', 'MXN', '225.50', '', ''],
+        ['B', 'Std', 'USD', '4.41', '', '']
       ),
     };
 
@@ -328,8 +328,8 @@ describe('report totals per currency', () => {
       files = {
         only: tsv(
           ['sku', 'product-size-tier', cur, amt, ...extra],
-          ['A', 'Std', 'USD', '1.50'],
-          ['B', 'Std', 'USD', '4.41']
+          ['A', 'Std', 'USD', '1.50', '', ''],
+          ['B', 'Std', 'USD', '4.41', '', '']
         ),
       };
 
@@ -432,6 +432,63 @@ describe('strict report reading', () => {
   });
 });
 
+describe('documents that are not the report', () => {
+  it.each([
+    'get_fba_fee_estimates',
+    'get_storage_fees',
+    'get_longterm_storage_fees',
+    'get_fba_reimbursements',
+    'get_inventory_ledger',
+  ])('%s fails instead of reporting zero', async (tool) => {
+    files = { only: '{"errorDetails":"Report generation failed"}' };
+    await expect(run(tool)).rejects.toThrow(/Unexpected report format/);
+  });
+
+  it('fails when a line break in a name cuts a row in two', async () => {
+    files = { only: 'sku\tproduct-name\tcurrency\testimated-fee-total\nA\tTwo\nlines\tUSD\t5.00' };
+    await expect(run('get_fba_fee_estimates')).rejects.toThrow(/cut short/);
+  });
+});
+
+describe('fee details', () => {
+  it('averages only the SKUs that have an estimate', async () => {
+    files = {
+      only: tsv(
+        ['sku', 'currency', 'estimated-fee-total'],
+        ['A', 'USD', '5.00'],
+        ['B', 'USD', '--']
+      ),
+    };
+    expect((await run('get_fba_fee_estimates')).summary).toMatchObject({
+      averageFeePerSku: '5.00',
+      skusWithoutEstimate: 1,
+    });
+  });
+
+  it('keeps the largest charge in the top 50', async () => {
+    const rows = Array.from({ length: 50 }, (_, i) => [`S${i}`, 'USD', '1', '2.00']);
+    files = {
+      only: tsv(['sku', 'currency', 'qty-charged', 'amount-charged'], ...rows, [
+        'BIG',
+        'USD',
+        '1',
+        '1,234.56',
+      ]),
+    };
+    expect((await run('get_longterm_storage_fees')).ltsfDetails[0].sku).toBe('BIG');
+  });
+});
+
+describe('request timeouts', () => {
+  it.each([
+    ['get', true],
+    ['post', false],
+  ])('repeats a timed-out %s: %s', (method, retryable) => {
+    const error = new axios.AxiosError('timeout', 'ECONNABORTED', { method } as never);
+    expect((client as any).handleError(error).retryable).toBe(retryable);
+  });
+});
+
 describe('get_longterm_storage_fees', () => {
   const header = [
     'snapshot-date',
@@ -463,7 +520,7 @@ describe('get_longterm_storage_fees', () => {
   it('refuses more than one month before asking Amazon', async () => {
     await expect(
       run('get_longterm_storage_fees', { startDate: '2026-10-01', endDate: '2026-12-20' })
-    ).rejects.toThrow(/one month/);
+    ).rejects.toThrow(/same calendar month/);
     expect(post).not.toHaveBeenCalled();
   });
 });
@@ -656,6 +713,8 @@ describe('get_inventory_ledger', () => {
     'Damaged',
     'Disposed',
     'Other Events',
+    'Vendor Returns',
+    'Warehouse Transfer In/Out',
     'Ending Warehouse Balance',
     'Unknown Events',
     'Location',
@@ -667,7 +726,8 @@ describe('get_inventory_ledger', () => {
     start: number,
     shipped: number,
     lost: number,
-    end: number
+    end: number,
+    removed = 0
   ) =>
     [
       date,
@@ -683,6 +743,8 @@ describe('get_inventory_ledger', () => {
       lost,
       0,
       0,
+      0,
+      removed,
       0,
       end,
       0,
@@ -715,6 +777,7 @@ describe('get_inventory_ledger', () => {
   });
 
   it('uses monthly rows for whole months', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-02-01T00:00:00Z'));
     files = {
       only: tsv(
         header,
@@ -728,6 +791,27 @@ describe('get_inventory_ledger', () => {
     });
     expect(out.summary.timePeriod).toBe('MONTHLY');
     expect(out.byAsin[0]).toMatchObject({ startingBalance: 100, endingBalance: 80 });
+  });
+
+  it('shows removals, and any change the movements do not explain', async () => {
+    files = { only: tsv(header, line('11/2026', 'SELLABLE', 100, -10, 0, 45, -50)) };
+    const out = await run('get_inventory_ledger');
+    expect(out.byAsin[0]).toMatchObject({ removals: -50, netAdjustments: 0, unexplainedChange: 5 });
+  });
+
+  it('asks for daily rows, up to today, while the last month is not over', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-25T12:00:00Z'));
+    files = { only: tsv(header, line('12/20/2026', 'SELLABLE', 100, -10, 0, 90)) };
+    const out = await run('get_inventory_ledger', {
+      startDate: '2026-11-01',
+      endDate: '2026-12-31',
+    });
+    now.mockRestore();
+    expect(post.mock.calls[0][1]).toMatchObject({
+      dataEndTime: '2026-12-25T12:00:00Z',
+      reportOptions: { aggregatedByTimePeriod: 'DAILY' },
+    });
+    expect(out.summary.warning).toMatch(/no rows after 2026-12-20/);
   });
 
   it('warns when there are no rows', async () => {
@@ -813,6 +897,6 @@ describe('parseAmount', () => {
     ['--', null],
     ['1,234.56', 1234.56],
     ['1,234', null],
-    ['1e3', null],
+    ['9.0E-4', 0.0009],
   ])('%p -> %p', (text, value) => expect(parseAmount(text as string)).toBe(value));
 });

@@ -2,16 +2,16 @@
 export const UNKNOWN_CURRENCY = 'UNKNOWN';
 
 /**
- * Parse a report amount strictly: a plain decimal number, or one with thousands separators and a
- * decimal point ("1,234.56"). Returns null for anything else, so a value like "12,34" is reported
- * instead of being silently truncated to 12 by parseFloat.
+ * Parse a report amount strictly: a decimal number (also as "9.0E-4"), or one with thousands
+ * separators and a decimal point ("1,234.56"). Returns null for anything else, so a value like
+ * "12,34" is reported instead of being silently truncated to 12 by parseFloat.
  */
 export function parseAmount(value: string | undefined): number | null {
   const text = (value ?? '').trim();
   if (/^[+-]?\d{1,3}(,\d{3})+\.\d+$/.test(text)) {
     return Number(text.replace(/,/g, ''));
   }
-  return /^[+-]?(\d+\.?\d*|\.\d+)$/.test(text) ? Number(text) : null;
+  return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text) ? Number(text) : null;
 }
 
 /**

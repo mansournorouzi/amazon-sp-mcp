@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { getConfig } from '../../config/index.js';
 import { requestAndDownloadReport } from '../../utils/report-poller.js';
 import { parseCSV } from '../../utils/csv-parser.js';
-import { groupByCurrency, headlineTotals, sumColumn } from '../../utils/money.js';
+import { groupByCurrency, headlineTotals, parseAmount, sumColumn } from '../../utils/money.js';
 import { REPORT_TYPES } from '../../types/sp-api.js';
 
 // Input schemas
@@ -99,6 +99,12 @@ function countDistinct<T>(rows: T[], keyOf: (row: T) => string): number {
   return new Set(rows.map(keyOf)).size;
 }
 
+// Average over the SKUs that have an estimate; Amazon writes "--" for those it cannot estimate.
+function averageFee(rows: FeeEstimateRecord[]): string {
+  const known = rows.filter((r) => parseAmount(r.estimated_fee_total) !== null);
+  return (known.length > 0 ? sumColumn(known, 'estimated_fee_total') / known.length : 0).toFixed(2);
+}
+
 // Split rows by currency and product size tier, so no line adds two currencies together.
 function groupByCurrencyAndTier<T extends { currency: string; product_size_tier: string }>(
   records: T[]
@@ -136,7 +142,10 @@ export const feeTools = [
       });
 
       // Parse the CSV data
-      const records = parseCSV<FeeEstimateRecord>(data, { delimiter: '\t' });
+      const records = parseCSV<FeeEstimateRecord>(data, {
+        delimiter: '\t',
+        requiredColumns: ['estimated_fee_total'],
+      });
 
       // Calculate summary statistics
       const totalsByCurrency = [...groupByCurrency(records, (r) => r.currency)].map(
@@ -146,7 +155,7 @@ export const feeTools = [
             currency,
             skuCount: rows.length,
             totalEstimatedFees: total.toFixed(2),
-            averageFeePerSku: (total / rows.length).toFixed(2),
+            averageFeePerSku: averageFee(rows),
           };
         }
       );
@@ -159,6 +168,9 @@ export const feeTools = [
               {
                 summary: {
                   totalSkus: records.length,
+                  skusWithoutEstimate: records.filter(
+                    (r) => parseAmount(r.estimated_fee_total) === null
+                  ).length,
                   ...headlineTotals(totalsByCurrency, {
                     totalEstimatedFees: '0.00',
                     averageFeePerSku: '0.00',
@@ -172,7 +184,7 @@ export const feeTools = [
                       tier,
                       currency,
                       skuCount: rows.length,
-                      averageFee: (total / rows.length).toFixed(2),
+                      averageFee: averageFee(rows),
                       totalFee: total.toFixed(2),
                     };
                   })
@@ -246,7 +258,10 @@ export const feeTools = [
       });
 
       // Parse the CSV data
-      const records = parseCSV<StorageFeeRecord>(data, { delimiter: '\t' });
+      const records = parseCSV<StorageFeeRecord>(data, {
+        delimiter: '\t',
+        requiredColumns: ['estimated_monthly_storage_fee', 'estimated_total_item_volume'],
+      });
 
       // Calculate summary statistics
       const totalVolume = sumColumn(records, 'estimated_total_item_volume');
@@ -283,8 +298,8 @@ export const feeTools = [
                 storageFees: records
                   .sort(
                     (a, b) =>
-                      parseFloat(b.estimated_monthly_storage_fee) -
-                      parseFloat(a.estimated_monthly_storage_fee)
+                      (parseAmount(b.estimated_monthly_storage_fee) ?? 0) -
+                      (parseAmount(a.estimated_monthly_storage_fee) ?? 0)
                   )
                   .slice(0, 50)
                   .map((r) => ({
@@ -313,7 +328,7 @@ export const feeTools = [
   {
     name: 'get_longterm_storage_fees',
     description:
-      'Get the aged inventory surcharge (formerly long-term storage fees) that Amazon charged, by product and age tier. Covers one month per call: the range must be 31 days or less.',
+      'Get the aged inventory surcharge (formerly long-term storage fees) that Amazon charged, by product and age tier. Covers one month per call: both dates must be in the same calendar month.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -330,10 +345,12 @@ export const feeTools = [
     },
     handler: async (params: unknown) => {
       const input = getStorageFeesSchema.parse(params);
-      const days = (Date.parse(input.endDate) - Date.parse(input.startDate)) / 86_400_000;
-      if (!(days >= 0 && days < 31)) {
+      if (
+        input.startDate.slice(0, 7) !== input.endDate.slice(0, 7) ||
+        input.startDate > input.endDate
+      ) {
         throw new Error(
-          'Amazon provides this report for one month at a time: use a range of 1 to 31 days.'
+          'Amazon provides this report for one month at a time: both dates must be in the same calendar month.'
         );
       }
       const config = getConfig();
@@ -350,7 +367,10 @@ export const feeTools = [
       });
 
       // Parse the CSV data
-      const records = parseCSV<LongTermStorageFeeRecord>(data, { delimiter: '\t' });
+      const records = parseCSV<LongTermStorageFeeRecord>(data, {
+        delimiter: '\t',
+        requiredColumns: ['amount_charged', 'qty_charged'],
+      });
 
       const charges = (rows: LongTermStorageFeeRecord[]) => ({
         totalFees: sumColumn(rows, 'amount_charged').toFixed(2),
@@ -385,7 +405,10 @@ export const feeTools = [
                 },
                 byAgeTier,
                 ltsfDetails: [...records]
-                  .sort((a, b) => parseFloat(b.amount_charged) - parseFloat(a.amount_charged))
+                  .sort(
+                    (a, b) =>
+                      (parseAmount(b.amount_charged) ?? 0) - (parseAmount(a.amount_charged) ?? 0)
+                  )
                   .slice(0, 50)
                   .map((r) => ({
                     snapshotDate: r.snapshot_date,
