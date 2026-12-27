@@ -51,7 +51,7 @@ export function registerAllTools(server: Server): void {
     }
 
     try {
-      const result = await tool.handler(args);
+      const result = await tool.handler(args ?? {});
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

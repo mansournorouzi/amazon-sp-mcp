@@ -29,6 +29,9 @@ export class SPAPIClient {
 
     this.client = axios.create({
       baseURL: config.SP_API_ENDPOINT,
+      // Without these a stalled or endless response would hang the tool call forever.
+      timeout: 60_000,
+      maxContentLength: 50 * 1024 * 1024,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'amazon-sp-mcp/1.0.0 (Language=TypeScript)',
@@ -188,6 +191,16 @@ export class SPAPIClient {
         const errorMessage = details ? `${baseMessage} (${details})` : baseMessage;
         const errorCode = apiError?.code || 'CLIENT_ERROR';
         return new SPAPIError(errorMessage, status, errorCode, false);
+      }
+
+      // Our own timeout. Only a GET is repeated: repeating createReport could start a second report.
+      if (error.code === 'ECONNABORTED') {
+        return new SPAPIError(
+          'Amazon did not answer in time.',
+          undefined,
+          'TIMEOUT',
+          (error.config?.method ?? 'get').toLowerCase() === 'get'
+        );
       }
 
       // Network errors (retryable)

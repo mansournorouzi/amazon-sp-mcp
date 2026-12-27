@@ -2,7 +2,7 @@
 
 A Model Context Protocol (MCP) server that connects Claude to Amazon Seller Central via the SP-API. Enables natural language queries for sales data, inventory, reports, fees, reimbursements, and analytics.
 
-> **Security Notice (March 31, 2026):** The `axios` npm package was briefly compromised in a supply chain attack. Malicious versions `1.14.1` and `0.30.4` were published between 00:21 and 03:15 UTC on March 31 before npm removed them. These versions contained a trojanized dependency (`plain-crypto-js`) that installed a remote access trojan. **This repo's axios dependency has been pinned to `1.14.0` (the last clean version).** If you ran `npm install` during the attack window, delete your `node_modules` folder and reinstall. See: [Snyk advisory](https://snyk.io/blog/axios-npm-package-compromised-supply-chain-attack-delivers-cross-platform/), [Datadog analysis](https://securitylabs.datadoghq.com/articles/axios-npm-supply-chain-compromise/).
+> **Security Notice (March 31, 2026):** The `axios` npm package was briefly compromised in a supply chain attack. Malicious versions `1.14.1` and `0.30.4` were published between 00:21 and 03:15 UTC on March 31 before npm removed them. These versions contained a trojanized dependency (`plain-crypto-js`) that installed a remote access trojan. **This repo pinned axios to `1.14.0` (the last clean version) at the time; it is now pinned to exactly `1.22.0`, which also includes the security fixes released since.** If you ran `npm install` during the attack window, delete your `node_modules` folder and reinstall. See: [Snyk advisory](https://snyk.io/blog/axios-npm-package-compromised-supply-chain-attack-delivers-cross-platform/), [Datadog analysis](https://securitylabs.datadoghq.com/articles/axios-npm-supply-chain-compromise/).
 
 ## Key Feature: No AWS Credentials Required
 
@@ -162,14 +162,14 @@ Add `.mcp.json` to your project root:
 | `get_settlement_report` | Payment disbursement details |
 | `get_fba_fee_estimates` | Per-SKU fee breakdown |
 | `get_storage_fees` | Monthly storage charges |
-| `get_longterm_storage_fees` | LTSF for aged inventory (365+ days) |
+| `get_longterm_storage_fees` | Aged inventory surcharge by product and age tier (both dates in one calendar month) |
 
 ### Analytics
 | Tool | Description |
 |------|-------------|
 | `get_sales_traffic_report` | Sessions, page views, conversion rates |
-| `get_search_terms_report` | Brand Analytics search terms (Brand Registry required) |
-| `get_inventory_ledger` | Inventory movement summary |
+| `get_search_terms_report` | Brand Analytics search terms, filter by term or ASIN; exactly one day, week (Sun-Sat), month or quarter (Brand Registry required) |
+| `get_inventory_ledger` | Inventory movement summary; quantities are signed (shipments are negative) |
 
 ## Example Queries
 

@@ -1,12 +1,13 @@
 import { z } from 'zod';
 import { getSPAPIClient } from '../client/sp-api-client.js';
 import { getConfig } from '../config/index.js';
-import type { GetInventorySummariesResponse } from '../types/sp-api.js';
+import type { GetInventorySummariesResponse, InventorySummary } from '../types/sp-api.js';
 
 // Input schemas
 const getInventorySummarySchema = z.object({
   sellerSkus: z
     .array(z.string())
+    .max(50, 'At most 50 seller SKUs can be requested at once')
     .optional()
     .describe('Filter by specific seller SKUs (max 50)'),
   nextToken: z.string().optional().describe('Pagination token for next page of results'),
@@ -50,7 +51,7 @@ export const inventoryTools = [
       };
 
       if (input.sellerSkus && input.sellerSkus.length > 0) {
-        queryParams.sellerSkus = input.sellerSkus.slice(0, 50).join(',');
+        queryParams.sellerSkus = input.sellerSkus.join(',');
       }
 
       if (input.nextToken) {
@@ -132,18 +133,25 @@ export const inventoryTools = [
         queryParams.sellerSkus = input.sellerSku;
       }
 
-      const response = await client.get<GetInventorySummariesResponse>(
-        '/fba/inventory/v1/summaries',
-        queryParams,
-        { rateLimitCategory: 'inventory' }
-      );
+      // Read every page: the ASIN filter below is applied here, not by Amazon, so an item on a
+      // later page would otherwise look as if it had no inventory.
+      const summaries: InventorySummary[] = [];
+      let nextToken: string | undefined;
+      let page = 0;
+      const maxPages = 50;
+      do {
+        const response = await client.get<GetInventorySummariesResponse>(
+          '/fba/inventory/v1/summaries',
+          nextToken ? { ...queryParams, nextToken } : queryParams,
+          { rateLimitCategory: 'inventory' }
+        );
+        summaries.push(...(response.payload.inventorySummaries || []));
+        nextToken = response.pagination?.nextToken;
+        page++;
+      } while (nextToken && page < maxPages);
 
-      const summaries = response.payload.inventorySummaries || [];
-
-      // Filter by ASIN if provided
-      const filtered = input.asin
-        ? summaries.filter((item) => item.asin === input.asin)
-        : summaries;
+      const asin = input.asin?.trim().toUpperCase();
+      const filtered = asin ? summaries.filter((item) => item.asin === asin) : summaries;
 
       return {
         content: [
@@ -152,6 +160,10 @@ export const inventoryTools = [
             text: JSON.stringify(
               {
                 totalItems: filtered.length,
+                ...(nextToken && {
+                  incomplete: true,
+                  warning: `Only the first ${maxPages} pages of inventory were read; items may be missing.`,
+                }),
                 inventoryDetails: filtered.map((item) => ({
                   asin: item.asin,
                   fnSku: item.fnSku,

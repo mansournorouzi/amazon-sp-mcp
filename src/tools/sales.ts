@@ -196,7 +196,7 @@ export const salesTools = [
   {
     name: 'get_sales_summary',
     description:
-      'Get REAL-TIME sales summary calculated from orders data. USE THIS for yesterday/today sales (last 48 hours) since Sales API has a delay. Also useful when you need accurate recent data. Returns total sales, order count, units sold, and daily breakdown.',
+      'Get REAL-TIME sales summary calculated from orders data. USE THIS for yesterday/today sales (last 48 hours) since Sales API has a delay. Also useful when you need accurate recent data. Includes orders that have not shipped yet; pending orders have no price yet and are only counted. Returns total sales, order count, units sold, and daily breakdown. Days are UTC.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -251,17 +251,24 @@ export const salesTools = [
         page++;
       } while (nextToken && page < maxPages);
 
-      // Filter to completed orders (Shipped) and calculate totals
-      const shippedOrders = allOrders.filter(
-        (o) => o.OrderStatus === 'Shipped' || o.OrderStatus === 'PartiallyShipped'
-      );
+      // Count every order that is a sale, shipped or not. Canceled and unfulfillable orders are not
+      // sales. Pending ones have no price yet, so they are only reported as a number.
+      const notSales = ['Canceled', 'Unfulfillable', 'Pending', 'PendingAvailability'];
+      const salesOrders = allOrders.filter((o) => !notSales.includes(o.OrderStatus));
+
+      const ordersByStatus: Record<string, number> = {};
+      for (const o of allOrders) {
+        ordersByStatus[o.OrderStatus] = (ordersByStatus[o.OrderStatus] ?? 0) + 1;
+      }
+      const pendingOrders =
+        (ordersByStatus.Pending ?? 0) + (ordersByStatus.PendingAvailability ?? 0);
 
       // Calculate totals
       let totalSales = 0;
       let totalUnits = 0;
       const dailySales: Record<string, { sales: number; orders: number; units: number }> = {};
 
-      for (const order of shippedOrders) {
+      for (const order of salesOrders) {
         const amount = parseFloat(order.OrderTotal?.Amount || '0');
         const units = (order.NumberOfItemsShipped || 0) + (order.NumberOfItemsUnshipped || 0);
         totalSales += amount;
@@ -277,8 +284,8 @@ export const salesTools = [
         dailySales[day].units += units;
       }
 
-      const currency = shippedOrders[0]?.OrderTotal?.CurrencyCode || MARKETPLACE_CURRENCY[config.MARKETPLACE_ID] || 'USD';
-      const avgOrderValue = shippedOrders.length > 0 ? totalSales / shippedOrders.length : 0;
+      const currency = salesOrders.find((o) => o.OrderTotal)?.OrderTotal?.CurrencyCode || MARKETPLACE_CURRENCY[config.MARKETPLACE_ID] || 'USD';
+      const avgOrderValue = salesOrders.length > 0 ? totalSales / salesOrders.length : 0;
 
       // Sort daily data by date
       const dailyBreakdown = Object.entries(dailySales)
@@ -298,7 +305,9 @@ export const salesTools = [
               {
                 summary: {
                   dateRange: { start: input.startDate, end: input.endDate },
-                  totalOrders: shippedOrders.length,
+                  totalOrders: salesOrders.length,
+                  pendingOrders,
+                  ordersByStatus,
                   totalOrdersIncludingCanceled: allOrders.length,
                   totalUnits: totalUnits,
                   totalSales: {
@@ -307,6 +316,10 @@ export const salesTools = [
                   },
                   averageOrderValue: avgOrderValue.toFixed(2),
                   pagesFetched: page,
+                  ...(nextToken && {
+                    incomplete: true,
+                    warning: `Only the first ${allOrders.length} orders were read; the totals are too low. Use a shorter date range.`,
+                  }),
                 },
                 dailyBreakdown,
               },

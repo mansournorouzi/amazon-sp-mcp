@@ -35,7 +35,7 @@ export const orderTools = [
   {
     name: 'get_orders',
     description:
-      'Retrieve a list of orders from Amazon Seller Central. You can filter by date range, status, and fulfillment channel. Returns order summaries including order ID, status, total, and buyer info.',
+      'Retrieve a list of orders from Amazon Seller Central. You can filter by date range, status, and fulfillment channel. Returns order summaries including order ID, status, and total. Buyer details are never returned.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -152,7 +152,7 @@ export const orderTools = [
   {
     name: 'get_order_details',
     description:
-      'Get detailed information about a specific Amazon order by order ID. Returns full order details including shipping address, buyer info, and order status.',
+      'Get detailed information about a specific Amazon order by order ID. Returns status, totals, shipping and delivery dates. The buyer and the shipping address are deliberately left out.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -194,8 +194,6 @@ export const orderTools = [
                 numberOfItemsUnshipped: order.NumberOfItemsUnshipped,
                 isPrime: order.IsPrime,
                 isBusinessOrder: order.IsBusinessOrder,
-                shippingAddress: order.ShippingAddress,
-                buyerInfo: order.BuyerInfo,
                 earliestShipDate: order.EarliestShipDate,
                 latestShipDate: order.LatestShipDate,
                 earliestDeliveryDate: order.EarliestDeliveryDate,

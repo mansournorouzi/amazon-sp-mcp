@@ -4,8 +4,16 @@ import { getConfig } from '../config/index.js';
 import type { GetCatalogItemResponse, SearchCatalogItemsResponse } from '../types/sp-api.js';
 
 // Input schemas
+// The ASIN goes into the request path, so anything else (e.g. "../../orders/...") must be refused.
+const asinPattern = /^[A-Z0-9]{10}$/;
+
 const getCatalogItemSchema = z.object({
-  asin: z.string().describe('The ASIN of the product to retrieve'),
+  asin: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .regex(asinPattern, 'Invalid ASIN format (expected 10 letters or digits, e.g. B000TEST01)')
+    .describe('The ASIN of the product to retrieve'),
   includedData: z
     .string()
     .optional()
@@ -62,7 +70,7 @@ export const catalogTools = [
       };
 
       const response = await client.get<GetCatalogItemResponse>(
-        `/catalog/2022-04-01/items/${input.asin}`,
+        `/catalog/2022-04-01/items/${encodeURIComponent(input.asin)}`,
         queryParams,
         { rateLimitCategory: 'catalog' }
       );
