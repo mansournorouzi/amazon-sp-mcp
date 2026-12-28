@@ -30,7 +30,7 @@ As of October 2023, Amazon SP-API no longer requires AWS IAM credentials. This s
 
 ## Prerequisites
 
-- Node.js 18+
+- Node.js 22.12+
 - Amazon Seller Central account
 - SP-API application registered in Developer Central
 - LWA credentials (Client ID, Client Secret, Refresh Token)
