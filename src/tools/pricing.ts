@@ -7,7 +7,7 @@ import { getConfig } from '../config/index.js';
 
 const getMyPriceSchema = z.object({
   sellerSku: z.string().min(1, 'sellerSku is required'),
-  marketplaceId: z.string().min(1).optional().default('ATVPDKIKX0DER'),
+  marketplaceId: z.string().min(1).optional(),
 });
 
 // --- Response shapes (only the fields this tool reads) ---
@@ -182,8 +182,7 @@ export const pricingTools = [
         },
         marketplaceId: {
           type: 'string',
-          description: 'Marketplace ID (default ATVPDKIKX0DER, Amazon.com US)',
-          default: 'ATVPDKIKX0DER',
+          description: 'Marketplace ID (default: the configured MARKETPLACE_ID)',
         },
       },
       required: ['sellerSku'],
@@ -192,7 +191,7 @@ export const pricingTools = [
       const input = getMyPriceSchema.parse(params);
       const client = getSPAPIClient();
       const config = getConfig();
-      const marketplaceId = input.marketplaceId;
+      const marketplaceId = input.marketplaceId ?? config.MARKETPLACE_ID;
       const now = new Date();
 
       const errors: CallError[] = [];

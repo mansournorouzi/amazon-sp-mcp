@@ -1,4 +1,4 @@
-import { jest, describe, it, expect, beforeAll, beforeEach } from '@jest/globals';
+import { jest, describe, it, expect, beforeAll, beforeEach, afterEach } from '@jest/globals';
 
 // Config is read from the environment on first use; dummy values, no network is ever reached.
 process.env.LWA_CLIENT_ID = 'test-client-id';
@@ -9,6 +9,7 @@ process.env.MARKETPLACE_ID = 'ATVPDKIKX0DER';
 
 const { getSPAPIClient, SPAPIError } = await import('../src/client/sp-api-client.js');
 const { pricingTools } = await import('../src/tools/pricing.js');
+const { getConfig } = await import('../src/config/index.js');
 
 type AnyClient = Record<string, unknown> & { client: { request: unknown } };
 
@@ -164,6 +165,35 @@ describe('get_my_price', () => {
     }
     expect(getMock.mock.calls[0][0]).toBe('/listings/2021-08-01/items/TESTSELLER/SKU-1');
     expect(getMock.mock.calls[1][0]).toBe('/products/pricing/v0/items/B000TEST01/offers');
+  });
+
+  describe('marketplace', () => {
+    const CA = 'A2EUQ1WTGCTBG2';
+    const US = 'ATVPDKIKX0DER';
+    const config = getConfig();
+    const original = config.MARKETPLACE_ID;
+
+    beforeEach(() => {
+      config.MARKETPLACE_ID = CA;
+      getMock.mockImplementation(async (path: unknown) =>
+        String(path).startsWith('/listings/') ? listing : offers
+      );
+    });
+
+    afterEach(() => {
+      config.MARKETPLACE_ID = original;
+    });
+
+    it.each([
+      ['defaults to the configured MARKETPLACE_ID', {}, CA],
+      ['uses an explicit marketplaceId over the configured one', { marketplaceId: US }, US],
+    ])('%s', async (_name, extra, expected) => {
+      const out = await run({ sellerSku: 'SKU-1', ...extra });
+
+      expect(out.marketplaceId).toBe(expected);
+      expect(getMock.mock.calls[0][1]).toMatchObject({ marketplaceIds: expected });
+      expect(getMock.mock.calls[1][1]).toMatchObject({ MarketplaceId: expected });
+    });
   });
 
   it('names the missing role on a Listings 403 and skips pricing without an ASIN', async () => {
